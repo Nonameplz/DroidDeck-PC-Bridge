@@ -1,0 +1,234 @@
+# DroidDeck-PC-Bridge 开发计划
+
+> **依据文档**：[DroidDeck-PC跨设备联调可行性分析.md](../DroidDeck-PC跨设备联调可行性分析.md)  
+> **制定日期**：2026-12-14  
+> **目标**：构建一套“免 Root、真机执行、PC 端 Web + CLI 双形态联调”的 Proton `.exe` 测试平台。
+
+---
+
+## 一、本机环境核查与技术栈拍板
+
+在制定计划前已核查当前 Windows 开发机环境：
+
+| 工具 / 运行时 | 本机现状 | 开发计划中的定位 |
+| :--- | :--- | :--- |
+| **Python 3.12.6 + `uv`** | 已安装 | **PC 端 CLI / 本地服务** 与 **设备端 Agent** 统一使用 Python，开发与调试效率最高 |
+| **Node.js 22 + `npm`** | 已安装 | 用于构建 **Phase 2 Web 控制台**（编译后输出静态文件嵌入 Python 包，运行期零 Node 依赖）及 **Phase 3 Decky 插件前端** |
+| **Git** | 已安装 | 仓库版本管理 |
+| **Go** | 未安装 | 不作为 MVP/主力语言，后续仅在需要极致单文件性能时考虑重写 Agent |
+| **`adb` / `scrcpy`** | 未在 `PATH` 中 | **Phase 0 首要准备项**：安装 Android Platform-Tools 与 `scrcpy`，同时在 PC 端工具内支持配置文件指定自定义路径 |
+
+### 关键架构决策（相对可行性分析的工程细化）
+
+1. **设备端 Agent (`dd_agent.py`)：纯 Python 3.8+ 标准库、零第三方依赖**
+   - DroidDeck 容器内自带 Python 3，零依赖单文件可直接拷贝运行，不折腾 `pip` 或 ARM64 C 扩展编译。
+2. **实时日志协议选用 `REST + SSE (text/event-stream)` 而非手写 WebSocket**
+   - 纯 Python 标准库实现 SSE 极轻量、支持 `Last-Event-ID` 断线续传、原生兼容浏览器 `EventSource` 与 Python `httpx`，可彻底规避手写 RFC 6455 WebSocket 帧解析的维护成本。
+3. **内置离线 `--mock` 模式，解耦真机依赖**
+   - 设备端 Agent 支持 `--mock` 启动模式（在 PC 本机直接运行，模拟 Proton 列表与实时日志流），确保即使未连接手机，也能完成 90% 的 CLI、同步算法、日志归因与 Web UI 开发自测。
+
+---
+
+## 二、项目目录结构规划
+
+```text
+DroidDeck-PC-Bridge/
+├── agent/                          # 设备端 (部署于 DroidDeck 容器内)
+│   ├── dd_agent.py                 # 单文件零依赖 HTTP + SSE 服务（核心执行器）
+│   ├── env_capture.sh              # 一次性 Steam/DroidDeck 真实环境快照抓取脚本
+│   └── start_agent.sh              # 设备端便捷启动脚本（USB 本地 / --lan 局域网）
+├── pc/                             # PC 端核心工程 (Python 3.12 + uv)
+│   ├── pyproject.toml              # 暴露全局命令行入口 ddbg
+│   └── src/ddbg/
+│       ├── cli.py                  # CLI 命令定义 (doctor/push/run/kill/prefix/batch/ui)
+│       ├── config.py               # 本地配置 (adb/scrcpy 路径、默认设备、Token)
+│       ├── adb.py                  # ADB 探测、adb forward 守护、幽灵进程修复、logcat、screencap
+│       ├── scrcpy.py               # scrcpy 一键投屏进程管理
+│       ├── client.py               # 设备端 REST + SSE 客户端（含断线重连）
+│       ├── sync.py                 # 文件树扫描、SHA256 清单比对与增量上传
+│       ├── presets.py              # Proton/Wine/DXVK 调试环境变量预设
+│       ├── analyzer.py             # 日志自动归因引擎（规则驱动）
+│       ├── batch.py                # 批量回归执行器 + Markdown/HTML 报告生成
+│       ├── server.py               # ddbg ui 本地 FastAPI 服务（托管静态前端 + 桥接本地 ADB/scrcpy）
+│       └── static/                 # 构建产出的 Web 前端静态资源
+├── web/                            # Web 控制台前端源码 (Vite + React + TypeScript)
+├── decky-plugin/                   # Phase 3: Decky Loader 插件封装
+├── tests/                          # 自动化测试
+│   ├── test_agent_api.py           # Agent 协议、路径安全、进程清理测试
+│   ├── test_sync.py                # 增量同步清单比对测试
+│   ├── test_analyzer.py            # 归因规则测试（配真实 Proton/Wine 错误日志样例）
+│   └── fixtures/                   # 典型日志样本与最小测试配置
+└── docs/
+    ├── development-plan.md         # 本文档：分阶段开发计划
+    ├── protocol.md                 # 设备端 ⇄ PC 端完整 API 契约文档
+    └── device-setup.md             # DroidDeck 真机部署与环境基线记录
+```
+
+---
+
+## 三、核心通信协议契约（Phase 1 启动前冻结）
+
+所有接口均由 `dd_agent.py` 暴露，默认仅绑定 `127.0.0.1:18080`；开启 `--lan` 时绑定 `0.0.0.0:18080` 并强制校验 `Authorization: Bearer <token>`。
+
+| 模块 | 方法与路径 | 用途与关键行为 |
+| :--- | :--- | :--- |
+| **探活与环境** | `GET /api/info` | 返回架构、Python 版本、扫描到的 Proton 列表（含路径）、环境快照状态、`DISPLAY`/`VK_ICD_FILENAMES`、磁盘剩余空间、当前活跃任务数 |
+| **环境快照** | `GET / POST /api/env/snapshot` | 读取或写入从真实 DroidDeck 会话抓取的环境变量 JSON |
+| **应用与同步** | `GET /api/apps` | 列出设备工作区中已推送的应用及占用空间 |
+| **增量清单** | `GET /api/apps/{app}/manifest` | 返回应用目录下所有文件的 `{rel_path: {size, sha256}}` |
+| **文件上传** | `POST /api/apps/{app}/upload` | 流式接收单个文件（带目标相对路径与 SHA256 校验）或压缩包，严格拦截 `..` 路径穿越 |
+| **应用删除** | `DELETE /api/apps/{app}` | 清理应用文件 |
+| **启动运行** | `POST /api/runs` | 参数：`app`, `exe`, `args[]`, `proton`, `prefix`, `mode(gui\|headless)`, `wrap(direct\|gamescope)`, `env{}`, `timeout`；返回 `run_id` |
+| **实时日志流** | `GET /api/runs/{id}/stream` | **SSE 流**：实时推送 `meta` / `stdout` / `stderr` / `proton_log` / `exit` 事件，支持断线续传 |
+| **任务查询/下载** | `GET /api/runs/{id}` & `/log` | 查询任务状态、退出码、耗时；按需下载完整归档日志 |
+| **强杀清理** | `POST /api/runs/{id}/kill` | 执行 `killpg(SIGTERM)` → 2s 后 `SIGKILL` → `wineserver -k`，彻底消灭残留 Wine/FEX 进程 |
+| **Prefix 管理** | `GET /api/prefixes` / `DELETE /api/prefixes/{name}` | 查看与重置/删除独立 `STEAM_COMPAT_DATA_PATH` |
+
+---
+
+## 四、分阶段开发计划与里程碑
+
+```mermaid
+flowchart LR
+    P0["Phase 0: 环境基线与自检 (0.5天)"] --> P1["Phase 1: MVP 闭环 Agent + CLI (1-1.5天)"]
+    P1 --> P2["Phase 2: Web 控制台 + 智能诊断 (2-2.5天)"]
+    P2 --> P3["Phase 3: 批量回归 + Decky 插件 (2-3天)"]
+```
+
+### Phase 0：环境准备与真机基线确认（预计 0.5 天）
+
+> [!IMPORTANT]
+> 本阶段是零返工的关键前置步骤，先确认真实设备路径与通道，再编码适配。
+
+- [ ] **0.1 PC 端依赖安装**
+  - 安装 Android Platform-Tools（`adb`）与 `scrcpy`，加入系统 `PATH` 或记录安装路径。
+  - 手机连 USB 开启调试，在 Windows 终端验证 `adb devices` 显示 `device`。
+- [ ] **0.2 真机 5 项环境基线探测**
+  - 在 DroidDeck 桌面模式终端核实：
+    1. `python3 --version`（确认 ≥ 3.8）。
+    2. `compatibilitytools.d` 真实目录及 `proton` 脚本位置。
+    3. `env | grep -iE "vk_|display|wayland|fex|steam|xdg|proot"` 实际输出。
+    4. 确认容器内高性能工作目录（如 `~/.local/share/dd-bridge`），避开 `/sdcard` FUSE。
+    5. 用 `python3 -m http.server 18080 --bind 127.0.0.1` + `adb forward tcp:18080 tcp:18080` 验证免 Root 通道畅通。
+- [ ] **0.3 冻结基础文档与骨架**
+  - 落盘 `docs/device-setup.md` 与 `docs/protocol.md`。
+  - 初始化 `pc/`（`uv init`）与 `agent/` 目录结构。
+
+**阶段交付标准**：PC 可通过 `adb forward` 稳定访问 DroidDeck 内部监听端口，且真实 Proton 路径与关键环境变量已记录归档。
+
+---
+
+### Phase 1：MVP 核心闭环 — `dd_agent.py` + `ddbg` CLI（预计 1 ~ 1.5 天）
+
+目标：跑通“PC 命令行推包 → 真机 Proton 执行 → PC 终端实时彩色流式日志 → 干净杀进程与 Prefix 隔离”全链路。
+
+- [ ] **1.1 设备端 `agent/dd_agent.py`（纯标准库多线程实现）**
+  - 基于 `ThreadingHTTPServer` 实现 REST + SSE 服务，支持 `--bind`、`--port`、`--lan`（自动生成随机 Token）、`--workspace`、`--mock`。
+  - **环境探测模块**：自动扫描常见 Steam/DroidDeck `compatibilitytools.d` 路径，解析可用 Proton 列表，读取并合并环境快照。
+  - **文件同步模块**：实现目录 `manifest` 计算（路径 + 大小 + SHA256）、流式单文件写入、路径穿越安全校验。
+  - **ProtonRunner 模块**：
+    - 自动装配 `STEAM_COMPAT_DATA_PATH`（按 Prefix 隔离）、`STEAM_COMPAT_CLIENT_INSTALL_PATH`、`SteamAppId`（默认 `0`）、`PROTON_LOG_DIR`。
+    - 使用 `subprocess.Popen(..., start_new_session=True)` 建立独立进程组（PGID）。
+    - 独立线程实时读取 `stdout`/`stderr`，并当 `PROTON_LOG=1` 时异步 tail 最新 `steam-*.log` 推送到 SSE 队列，同时全量落盘。
+    - 实现可靠清理：`os.killpg(pgid, SIGTERM)` → 超时 `SIGKILL` → 针对对应 Prefix 调用 `wineserver -k`。
+    - 支持 `gui`（复用当前 `DISPLAY`/`WAYLAND_DISPLAY`）与 `headless`（优先 `Xvfb` 或无头运行）模式切换。
+- [ ] **1.2 PC 端 ADB 桥接与设备健康检查 (`adb.py` + `ddbg doctor`)**
+  - 自动探测 `adb` 路径（PATH + 常见目录 + 配置文件）。
+  - 自动检测与恢复 `adb forward tcp:18080 tcp:18080`（断线重连自动补发）。
+  - `ddbg doctor`：一站式体检（ADB 连通 → 端口转发 → Agent 状态 → Proton 列表 → 环境快照 → 检测 Android 12+ 幽灵进程限制）。
+  - `ddbg doctor --fix-phantom`：一键下发关闭幽灵进程限制的 ADB 命令。
+- [ ] **1.3 PC 端增量同步与远程执行 (`sync.py` + `client.py` + `cli.py`)**
+  - `ddbg push <file_or_dir> --app <name>`：比对远端 `manifest`，仅上传新增/修改文件（带 `rich` 进度条与跳过文件统计），可选 `--clean` 删除远端多余文件。
+  - `ddbg run <app/rel.exe>`：支持 `--proton`、`--prefix`、`--env KEY=VAL`（可多次指定）、`--arg`、`--mode`、`--timeout`。实时按级别着色输出日志，监听 `Ctrl+C` 触发远端 `POST /api/runs/{id}/kill` 防止孤儿进程。
+  - `ddbg kill <run_id>`、`ddbg prefix list|reset|rm`。
+- [ ] **1.4 单元测试与 Mock 闭环验证**
+  - 编写 `tests/test_agent_api.py` 与 `tests/test_sync.py`，在本地使用 `--mock` 模式跑通完整 CLI 回归。
+  - **真机实测**：分别跑通 1 个无头 CLI `.exe` 和 1 个简单 Win32 GUI `.exe`，确认退出码、日志流、强杀清理均符合预期。
+
+**阶段交付标准**：开发者在 Windows 终端敲 `ddbg push` + `ddbg run` 即可像本地调试一样在 DroidDeck 真机运行 `.exe` 并实时看日志。
+
+---
+
+### Phase 2：Web 控制台 + 环境还原 + 智能诊断（预计 2 ~ 2.5 天）
+
+目标：补齐可视化交互调试体验、100% 还原 DroidDeck 运行环境，并让常见 Proton/Wine/Vulkan 报错“自动说人话”。
+
+- [ ] **2.1 环境快照抓取器 (`agent/env_capture.sh`) 与调试预设 (`presets.py`)**
+  - 编写 `env_capture.sh`：挂在 DroidDeck/Steam 任意真实启动项前（`env_capture.sh %command%`），自动过滤无关易变变量并导出完整环境 JSON 到 Agent 目录，确保独立命令行执行与真实会话 100% 一致。
+  - 内置开箱即用调试预设：
+    - `standard`：默认纯净环境
+    - `wine-debug`：`PROTON_LOG=1`, `WINEDEBUG=+err,+loaddll`
+    - `dxvk-debug`：`DXVK_HUD=full`, `DXVK_LOG_LEVEL=info`
+    - `wined3d-fallback`：`PROTON_USE_WINED3D=1`
+    - `no-esync-fsync`：`PROTON_NO_ESYNC=1`, `PROTON_NO_FSYNC=1`
+- [ ] **2.2 Proton/Wine/Vulkan 日志自动归因引擎 (`analyzer.py`)**
+  - 设计可扩展的规则匹配引擎，覆盖高频故障模式并附带可执行的修复建议：
+    - **DLL 缺失**：`err:module:import_dll` / `failed to load`（识别 `vcruntime140`, `msvcp140`, `mfc*`, `d3dcompiler_*`, `api-ms-win-*` 等，提示补齐文件或 `WINEDLLOVERRIDES`）。
+    - **.NET / Mono 运行时问题**：提示安装 Wine Mono 或 `.NET Desktop Runtime`。
+    - **Vulkan / Turnip 异常**：`VK_ERROR_*`、ICD 缺失、设备创建失败，提示检查 `VK_ICD_FILENAMES` 或切 `wined3d-fallback` 对比排查。
+    - **显示与窗口问题**：`cannot open display` / X11 / Wayland 错误，提示检查会话模式。
+    - **异常退出码语义化**：`137`（SIGKILL → 提示幽灵进程查杀或 OOM）、`139`（SIGSEGV → FEX 转译或空指针崩溃）、`127`（缺失二进制/动态库）。
+    - **大小写与路径问题**：识别 `file not found` 并提示 Linux 大小写敏感风险。
+  - CLI 运行结束后自动打印“诊断摘要”，Web 端实时增量高亮显示。
+- [ ] **2.3 PC 端本地桥接服务 (`ddbg ui` / `server.py`)**
+  - 基于 FastAPI + Uvicorn 启动本地 Web 服务（默认 `127.0.0.1:8088`，支持 `--open` 自动打开浏览器）。
+  - 代理转发至设备端 Agent API 与 SSE 日志流。
+  - 暴露 PC 本机独占能力接口：
+    - `POST /local/scrcpy/start`（一键拉起 `scrcpy` 投屏窗口，自动适配 USB 设备）
+    - `GET /local/logcat/stream`（SSE 推送过滤后的 `adb logcat` 流，用于排查宿主机层 Vulkan/OOM/杀进程问题）
+    - `POST /local/screencap`（调用 `adb exec-out screencap -p` 抓真机截图并回传浏览器预览）
+- [ ] **2.4 Web 控制台前端 (`web/`)**
+  - 使用 Vite + React + TypeScript 构建，产物编译到 `pc/src/ddbg/static/`。
+  - **界面模块规划**：
+    1. **顶部状态栏**：USB/Wi-Fi 连接指示、真机 Proton 列表、环境快照加载状态、磁盘余量、一键 `scrcpy` 投屏与真机截屏按钮。
+    2. **左侧推包与运行配置区**：拖拽上传 `.exe` / 文件夹 / `.zip`、已上传应用与可执行文件树选择、Proton 版本与 Prefix 管理（新建/重置/删除）、预设快捷勾选 + 自定义环境变量 KV 编辑器、运行 / 强杀按钮。
+    3. **右侧三功能工作台**：
+       - **实时日志面板**：虚拟列表渲染（轻松承载数万行 `PROTON_LOG` 不卡顿）、按 `stdout`/`stderr`/`err:`/`fixme:`/`warn:` 快速筛选、关键字/正则搜索、自动滚动锁定、一键导出 `.log`。
+       - **智能归因面板**：按严重级别分类展示诊断卡片，点击可定位对应原始日志行。
+       - **`adb logcat` 联动面板**：按 DroidDeck / Vulkan / Turnip / FEX / ActivityManager 预设过滤器实时监控系统层事件。
+
+**阶段交付标准**：执行 `ddbg ui` 打开浏览器即可完成推包、调参、实时看日志、看自动归因、一键开 `scrcpy` 交互与 `logcat` 联合排错。
+
+---
+
+### Phase 3：批量自动化回归 + 无线模式 + Decky 插件化（预计 2 ~ 3 天，按需迭代）
+
+目标：从“单次交互调试工具”升级为“自动化兼容性测试与 Game Mode 原生联调平台”。
+
+- [ ] **3.1 `ddbg batch` 批量测试与可视化报告 (`batch.py`)**
+  - 支持目录通配符（`ddbg batch ./suite/*.exe`）及 YAML 测试清单（为每个 `.exe` 单独配置参数、超时、判定策略：`exit_zero` 适用于 CLI、`stay_alive` 适用于 GUI/3D 程序）。
+  - 对 `stay_alive` 类程序：稳定运行至超时阈值后，自动调用 `adb exec-out screencap -p` 保存首屏/运行截图，再安全强杀并归档日志。
+  - 自动输出 **Markdown 报告**（适合提交文档/Issue）与 **自包含 HTML 报告**（内嵌截图缩略图、状态筛选、耗时统计、归因汇总与错误片段折叠）。
+- [ ] **3.2 局域网安全模式与高级执行模式**
+  - 完善 `--lan` 模式：Agent 启动输出一次性随机 Token 与连接指引；PC 端支持 `ddbg connect <url> --token <token>` 切换无线调试。
+  - 大型目录（>500MB）同步加速：支持 `.tar` 流式打包传输，或可选 `adb push` 快速直传。
+  - 新增包装运行模式：支持通过容器内 `gamescope` 或 Steam Runtime 包装运行，覆盖依赖 Steam 合成器/运行时的 `.exe`。
+- [ ] **3.3 Decky Loader 插件封装 (`decky-plugin/`)**
+  - 将 `dd_agent.py` 封装为标准 Decky 插件，在 DroidDeck Game Mode 侧边栏直接提供：
+    - 一键启动 / 停止联调服务
+    - USB 本地模式 / Wi-Fi 局域网模式切换（展示本机 IP 与当前 Token）
+    - 实时状态与活跃任务数显示
+    - 一键强杀全部测试残留 Wine/FEX 进程
+
+**阶段交付标准**：一键批量跑完多类 `.exe` 并产出图文兼容性报告；在 Game Mode 下无需切换桌面模式即可通过 Decky 侧边栏开启 PC 联调。
+
+---
+
+## 五、测试策略与风险防控
+
+| 维度 | 具体措施 |
+| :--- | :--- |
+| **无真机自动化测试** | 使用 `pytest` + `dd_agent.py --mock` 覆盖同步算法、协议接口、路径安全校验、进程组清理、归因规则库（使用真实 Proton 日志样本 `tests/fixtures/`）。 |
+| **真机黄金验证集** | 准备 3 类最小样本每次发版验证：① 控制台 CLI `.exe`（验证 stdout/退出码）；② 普通 Win32/Qt GUI `.exe`（验证 DISPLAY/投屏/强杀）；③ 轻量 DX11/Vulkan 图形测试 `.exe`（验证 Turnip/DXVK 环境还原）。 |
+| **大日志防内存爆炸** | Agent 端内存仅保留最近 N 行环形缓冲供断线重连，全量日志直接流式写盘；Web 端使用虚拟滚动列表，单次下载完整文件不撑爆浏览器内存。 |
+| **防误删与安全边界** | Agent 严格限定所有读写删除操作仅允许落在配置的 `workspace` 根目录内（`Path.resolve()` 前缀校验），默认仅监听 `127.0.0.1`。 |
+| **残留进程兜底** | 任务超时、客户端 `Ctrl+C`、Agent 退出（`atexit`/信号处理）三处均触发进程组清理 + `wineserver -k`。 |
+
+---
+
+## 六、待确认决策项
+
+在正式进入 **Phase 0 / Phase 1** 前，需确认以下 2 项：
+
+1. **Web 前端技术栈偏好**：Web 控制台（Phase 2）采用 **Vite + React + TypeScript**（打包静态资源内嵌进 Python 包，用户运行无需 Node），还是 **纯零构建单页 HTML/JS**？
+2. **启动顺序**：先连接 DroidDeck 设备完成 **Phase 0（安装 `adb` + 5 分钟真机自检）**，还是先基于 `--mock` 模式直接开始 **Phase 1 代码开发**？
