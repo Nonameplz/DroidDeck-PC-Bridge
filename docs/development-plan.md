@@ -100,19 +100,19 @@ flowchart LR
 > [!IMPORTANT]
 > 本阶段是零返工的关键前置步骤，先确认真实设备路径与通道，再编码适配。
 
-- [ ] **0.1 PC 端依赖安装**
+- [x] **0.1 PC 端依赖安装**
   - 安装 Android Platform-Tools（`adb`）与 `scrcpy`，加入系统 `PATH` 或记录安装路径。
   - 手机连 USB 开启调试，在 Windows 终端验证 `adb devices` 显示 `device`。
-- [ ] **0.2 真机 5 项环境基线探测**
+- [x] **0.2 真机 5 项环境基线探测**
   - 在 DroidDeck 桌面模式终端核实：
-    1. `python3 --version`（确认 ≥ 3.8）。
-    2. `compatibilitytools.d` 真实目录及 `proton` 脚本位置。
-    3. `env | grep -iE "vk_|display|wayland|fex|steam|xdg|proot"` 实际输出。
-    4. 确认容器内高性能工作目录（如 `~/.local/share/dd-bridge`），避开 `/sdcard` FUSE。
-    5. 用 `python3 -m http.server 18080 --bind 127.0.0.1` + `adb forward tcp:18080 tcp:18080` 验证免 Root 通道畅通。
-- [ ] **0.3 冻结基础文档与骨架**
+    1. `python3 --version`（确认 ≥ 3.8，实测 `Python 3.14.4`）。
+    2. `compatibilitytools.d` 真实目录及 `proton` 脚本位置（`/root/.local/share/Steam/compatibilitytools.d/DroidDeck-Proton 11-19.1`）。
+    3. `env | grep -iE "vk_|display|wayland|fex|steam|xdg|proot"` 实际输出（含 `DISPLAY=:0`、`WAYLAND_DISPLAY=wayland-1`、`DD-Turnip_v1.7.0`）。
+    4. 确认容器内高性能工作目录（`/root/.local/share/dd-bridge`），避开 `/sdcard` FUSE；确认 `/storage/emulated/0` ↔ `/root/Storage` 挂载可用于一键下发。
+    5. 配合 `ddbg deploy` + `ddbg doctor` 验证 `adb forward tcp:18080 tcp:18080` 通道。
+- [x] **0.3 冻结基础文档与骨架**
   - 落盘 `docs/device-setup.md` 与 `docs/protocol.md`。
-  - 初始化 `pc/`（`uv init`）与 `agent/` 目录结构。
+  - 初始化 `pc/`（`uv`）与 `agent/` 目录结构。
 
 **阶段交付标准**：PC 可通过 `adb forward` 稳定访问 DroidDeck 内部监听端口，且真实 Proton 路径与关键环境变量已记录归档。
 
@@ -122,7 +122,7 @@ flowchart LR
 
 目标：跑通“PC 命令行推包 → 真机 Proton 执行 → PC 终端实时彩色流式日志 → 干净杀进程与 Prefix 隔离”全链路。
 
-- [ ] **1.1 设备端 `agent/dd_agent.py`（纯标准库多线程实现）**
+- [x] **1.1 设备端 `agent/dd_agent.py`（纯标准库多线程实现）**
   - 基于 `ThreadingHTTPServer` 实现 REST + SSE 服务，支持 `--bind`、`--port`、`--lan`（自动生成随机 Token）、`--workspace`、`--mock`。
   - **环境探测模块**：自动扫描常见 Steam/DroidDeck `compatibilitytools.d` 路径，解析可用 Proton 列表，读取并合并环境快照。
   - **文件同步模块**：实现目录 `manifest` 计算（路径 + 大小 + SHA256）、流式单文件写入、路径穿越安全校验。
@@ -132,18 +132,19 @@ flowchart LR
     - 独立线程实时读取 `stdout`/`stderr`，并当 `PROTON_LOG=1` 时异步 tail 最新 `steam-*.log` 推送到 SSE 队列，同时全量落盘。
     - 实现可靠清理：`os.killpg(pgid, SIGTERM)` → 超时 `SIGKILL` → 针对对应 Prefix 调用 `wineserver -k`。
     - 支持 `gui`（复用当前 `DISPLAY`/`WAYLAND_DISPLAY`）与 `headless`（优先 `Xvfb` 或无头运行）模式切换。
-- [ ] **1.2 PC 端 ADB 桥接与设备健康检查 (`adb.py` + `ddbg doctor`)**
+- [x] **1.2 PC 端 ADB 桥接与设备健康检查 (`adb.py` + `ddbg doctor`)**
   - 自动探测 `adb` 路径（PATH + 常见目录 + 配置文件）。
   - 自动检测与恢复 `adb forward tcp:18080 tcp:18080`（断线重连自动补发）。
   - `ddbg doctor`：一站式体检（ADB 连通 → 端口转发 → Agent 状态 → Proton 列表 → 环境快照 → 检测 Android 12+ 幽灵进程限制）。
-  - `ddbg doctor --fix-phantom`：一键下发关闭幽灵进程限制的 ADB 命令。
-- [ ] **1.3 PC 端增量同步与远程执行 (`sync.py` + `client.py` + `cli.py`)**
+  - `ddbg doctor --fix-phantom`：一键下发关闭幽灵进程限制的 ADB 命令（兼容 HyperOS 部分权限提示）。
+- [x] **1.3 PC 端增量同步与远程执行 (`sync.py` + `client.py` + `cli.py`)**
+  - `ddbg deploy`：一键通过 `adb push` 下发 `dd_agent.py` 到 `/sdcard/Download/DroidDeck-Bridge/`。
   - `ddbg push <file_or_dir> --app <name>`：比对远端 `manifest`，仅上传新增/修改文件（带 `rich` 进度条与跳过文件统计），可选 `--clean` 删除远端多余文件。
   - `ddbg run <app/rel.exe>`：支持 `--proton`、`--prefix`、`--env KEY=VAL`（可多次指定）、`--arg`、`--mode`、`--timeout`。实时按级别着色输出日志，监听 `Ctrl+C` 触发远端 `POST /api/runs/{id}/kill` 防止孤儿进程。
-  - `ddbg kill <run_id>`、`ddbg prefix list|reset|rm`。
-- [ ] **1.4 单元测试与 Mock 闭环验证**
-  - 编写 `tests/test_agent_api.py` 与 `tests/test_sync.py`，在本地使用 `--mock` 模式跑通完整 CLI 回归。
-  - **真机实测**：分别跑通 1 个无头 CLI `.exe` 和 1 个简单 Win32 GUI `.exe`，确认退出码、日志流、强杀清理均符合预期。
+  - `ddbg kill <run_id>`、`ddbg runs`、`ddbg apps list|rm`、`ddbg prefix list|reset|rm`。
+- [ ] **1.4 单元测试与真机闭环验证**
+  - [x] 编写 `tests/test_agent_api.py`、`tests/test_adb.py`、`tests/test_cli_e2e.py`，在本地使用 `--mock` 模式跑通完整 CLI 回归（7/7 通过）。
+  - [ ] **真机实测**：部署 `dd_agent.py` 至 DroidDeck，分别跑通 1 个无头 CLI `.exe` 和 1 个简单 Win32 GUI `.exe`，确认退出码、日志流、强杀清理均符合预期。
 
 **阶段交付标准**：开发者在 Windows 终端敲 `ddbg push` + `ddbg run` 即可像本地调试一样在 DroidDeck 真机运行 `.exe` 并实时看日志。
 

@@ -1,0 +1,660 @@
+"""Command-line interface for DroidDeck-PC-Bridge (ddbg)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import re
+from typing import Annotated, Optional
+import urllib.parse
+
+from rich.console import Console
+from rich.panel import Panel
+from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn, TransferSpeedColumn
+from rich.table import Table
+from rich.text import Text
+import typer
+
+from ddbg import __version__
+from ddbg.adb import (
+    AdbError,
+    check_phantom_status,
+    ensure_forward,
+    find_adb,
+    fix_phantom_processes,
+    list_devices,
+    pick_device,
+    push_file,
+)
+from ddbg.client import AgentAPIError, AgentClient, AgentConnectionError
+from ddbg.config import DEFAULT_CONFIG_PATH, DdbgConfig
+from ddbg.sync import compute_sync_plan, scan_local_path
+
+app = typer.Typer(
+    name="ddbg",
+    help="DroidDeck-PC-Bridge: cross-device Proton .exe debugging CLI.",
+    no_args_is_help=True,
+)
+prefix_app = typer.Typer(help="Manage isolated Wine/Proton prefixes on the device.", no_args_is_help=True)
+apps_app = typer.Typer(help="Inspect or remove uploaded apps on the device.", no_args_is_help=True)
+config_app = typer.Typer(help="View or update local ddbg configuration.", no_args_is_help=True)
+
+app.add_typer(prefix_app, name="prefix")
+app.add_typer(apps_app, name="apps")
+app.add_typer(config_app, name="config")
+
+console = Console()
+err_console = Console(stderr=True)
+
+
+def _format_bytes(num: int) -> str:
+    value = float(num)
+    for unit in ("B", "KB", "MB", "GB"):
+        if value < 1024.0 or unit == "GB":
+            return f"{value:.1f} {unit}" if unit != "B" else f"{int(value)} B"
+        value /= 1024.0
+    return f"{num} B"
+
+
+def _is_loopback_url(url: str) -> bool:
+    parsed = urllib.parse.urlsplit(url)
+    return (parsed.hostname or "").lower() in ("127.0.0.1", "localhost", "::1")
+
+
+def _extract_port(url: str, default: int = 18080) -> int:
+    parsed = urllib.parse.urlsplit(url)
+    return parsed.port or default
+
+
+def _maybe_ensure_adb_forward(cfg: DdbgConfig, url: str, no_adb: bool) -> None:
+    if no_adb or not _is_loopback_url(url):
+        return
+    adb_path = find_adb(cfg.adb_path)
+    if not adb_path:
+        return
+    try:
+        dev = pick_device(adb_path, cfg.serial)
+        local_port = _extract_port(url, cfg.local_port)
+        ensure_forward(adb_path, local_port=local_port, remote_port=cfg.remote_port, serial=dev.serial)
+    except AdbError:
+        # Best-effort: allow falling through to a local --mock agent if no phone is connected.
+        return
+
+
+def _build_client(url: str | None, token: str | None, no_adb: bool) -> tuple[AgentClient, DdbgConfig, str]:
+    cfg = DdbgConfig.load()
+    target_url = (url or cfg.agent_url).rstrip("/")
+    target_token = token if token is not None else cfg.token
+    _maybe_ensure_adb_forward(cfg, target_url, no_adb=no_adb)
+    return AgentClient(target_url, token=target_token), cfg, target_url
+
+
+def _parse_env_items(items: list[str]) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for item in items:
+        if "=" not in item:
+            raise typer.BadParameter(f"Invalid --env entry {item!r}; expected KEY=VALUE")
+        key, value = item.split("=", 1)
+        key = key.strip()
+        if not key:
+            raise typer.BadParameter(f"Empty key in --env entry {item!r}")
+        result[key] = value
+    return result
+
+
+def _render_log_line(stream: str, line: str) -> Text:
+    lowered = line.lower()
+    if stream == "proton_log":
+        prefix = Text("[proton] ", style="cyan")
+    elif stream == "stderr":
+        prefix = Text("[stderr] ", style="yellow")
+    elif stream == "system":
+        prefix = Text("[agent] ", style="bold blue")
+    else:
+        prefix = Text("[stdout] ", style="green")
+
+    if "err:" in lowered or "fatal" in lowered or "traceback" in lowered:
+        body = Text(line, style="bold red")
+    elif "warn:" in lowered:
+        body = Text(line, style="yellow")
+    elif "fixme:" in lowered:
+        body = Text(line, style="dim magenta")
+    elif stream == "stderr":
+        body = Text(line, style="bright_yellow")
+    else:
+        body = Text(line)
+    return prefix + body
+
+
+def _find_default_agent_script() -> Path | None:
+    candidates = [
+        Path.cwd() / "agent" / "dd_agent.py",
+        Path(__file__).resolve().parents[3] / "agent" / "dd_agent.py",
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+@app.command()
+def version() -> None:
+    """Print ddbg version."""
+    console.print(f"ddbg {__version__}")
+
+
+@app.command()
+def doctor(
+    fix_phantom: Annotated[bool, typer.Option("--fix-phantom", help="Attempt to disable Android 12+ phantom process restrictions via ADB.")] = False,
+    no_adb: Annotated[bool, typer.Option("--no-adb", help="Skip ADB checks (useful for Wi-Fi LAN or local --mock mode).")] = False,
+    url: Annotated[Optional[str], typer.Option("--url", help="Override agent URL.")] = None,
+    token: Annotated[Optional[str], typer.Option("--token", help="Override Bearer token.")] = None,
+) -> None:
+    """Run end-to-end diagnostics for PC ADB, port forwarding, phantom process limits, and device agent."""
+    cfg = DdbgConfig.load()
+    target_url = (url or cfg.agent_url).rstrip("/")
+    target_token = token if token is not None else cfg.token
+
+    table = Table(title="DroidDeck-PC-Bridge Diagnostics", show_header=True, header_style="bold cyan")
+    table.add_column("Check", style="bold")
+    table.add_column("Status")
+    table.add_column("Details")
+
+    selected_serial: str | None = None
+    adb_path = find_adb(cfg.adb_path)
+
+    if not no_adb:
+        if adb_path:
+            table.add_row("ADB binary", "[green]OK[/green]", adb_path)
+            try:
+                devices = list_devices(adb_path)
+                ready = [d for d in devices if d.state == "device"]
+                if ready:
+                    dev = pick_device(adb_path, cfg.serial)
+                    selected_serial = dev.serial
+                    desc = f"{dev.serial} ({dev.model or dev.device or 'device'})"
+                    table.add_row("USB device", "[green]OK[/green]", desc)
+                elif devices:
+                    summary = ", ".join(f"{d.serial}:{d.state}" for d in devices)
+                    table.add_row("USB device", "[yellow]WARN[/yellow]", f"Connected but not ready: {summary}")
+                else:
+                    table.add_row("USB device", "[yellow]NONE[/yellow]", "No USB Android device detected")
+            except AdbError as exc:
+                table.add_row("USB device", "[red]FAIL[/red]", str(exc))
+
+            if selected_serial and _is_loopback_url(target_url):
+                local_port = _extract_port(target_url, cfg.local_port)
+                try:
+                    added = ensure_forward(adb_path, local_port=local_port, remote_port=cfg.remote_port, serial=selected_serial)
+                    note = "created" if added else "already active"
+                    table.add_row("ADB forward", "[green]OK[/green]", f"tcp:{local_port} -> tcp:{cfg.remote_port} ({note})")
+                except AdbError as exc:
+                    table.add_row("ADB forward", "[red]FAIL[/red]", str(exc))
+
+            if selected_serial:
+                if fix_phantom:
+                    res = fix_phantom_processes(adb_path, serial=selected_serial)
+                    if res.max_limit_ok and res.monitor_ok:
+                        table.add_row("Phantom procs", "[green]FIXED[/green]", f"max={res.status.max_phantom_processes}, monitor=false")
+                    elif res.max_limit_ok:
+                        table.add_row(
+                            "Phantom procs",
+                            "[yellow]PARTIAL[/yellow]",
+                            f"max={res.status.max_phantom_processes} (OK); {res.monitor_error or 'monitor unchanged'}",
+                        )
+                    else:
+                        table.add_row("Phantom procs", "[red]FAIL[/red]", res.monitor_error or "Could not update phantom process settings")
+                else:
+                    ps = check_phantom_status(adb_path, serial=selected_serial)
+                    if ps.limit_relaxed:
+                        detail = f"max={ps.max_phantom_processes}, monitor={ps.monitor_enabled or 'default'}"
+                        table.add_row("Phantom procs", "[green]OK[/green]", detail)
+                    else:
+                        table.add_row(
+                            "Phantom procs",
+                            "[yellow]WARN[/yellow]",
+                            f"max={ps.max_phantom_processes or 'default (32)'} — run `ddbg doctor --fix-phantom`",
+                        )
+        else:
+            table.add_row("ADB binary", "[yellow]MISSING[/yellow]", "Install Android Platform-Tools or set `ddbg config set --adb <path>`")
+    else:
+        table.add_row("ADB checks", "[dim]SKIPPED[/dim]", "--no-adb specified")
+
+    # Agent checks
+    agent_ok = False
+    with AgentClient(target_url, token=target_token) as client:
+        try:
+            health = client.health()
+            mode_label = "MOCK" if health.get("mock") else "DEVICE"
+            table.add_row("Agent health", "[green]OK[/green]", f"{target_url} (v{health.get('version')}, {mode_label})")
+            info = client.info()
+            agent_ok = True
+
+            protons = info.get("protons") or []
+            if isinstance(protons, list) and protons:
+                names = ", ".join(str(p.get("name")) for p in protons)
+                table.add_row("Protons", "[green]OK[/green]", names)
+            else:
+                table.add_row("Protons", "[yellow]NONE[/yellow]", f"None found under {info.get('steam_dir')}/compatibilitytools.d")
+
+            env_map = info.get("env") or {}
+            if isinstance(env_map, dict):
+                disp = env_map.get("DISPLAY") or "-"
+                wl = env_map.get("WAYLAND_DISPLAY") or "-"
+                vk = env_map.get("DROIDDECK_DISPLAY_DRIVER") or env_map.get("VK_ICD_FILENAMES") or "-"
+                table.add_row("Display / Vulkan", "[green]INFO[/green]", f"DISPLAY={disp}  WAYLAND={wl}  GPU={vk}")
+
+            free_mb = info.get("workspace_free_mb")
+            table.add_row(
+                "Workspace",
+                "[green]OK[/green]",
+                f"{info.get('workspace')} ({free_mb} MB free, Python {info.get('python_version')}, {info.get('arch')})",
+            )
+        except AgentConnectionError:
+            table.add_row(
+                "Agent health",
+                "[red]OFFLINE[/red]",
+                f"Cannot reach {target_url}. Start `dd_agent.py` in DroidDeck terminal (or run `ddbg deploy`).",
+            )
+        except AgentAPIError as exc:
+            table.add_row("Agent auth/API", "[red]ERROR[/red]", str(exc))
+
+    console.print(table)
+    if not agent_ok:
+        raise typer.Exit(code=1)
+
+
+@app.command()
+def deploy(
+    agent_file: Annotated[Optional[Path], typer.Option("--agent-file", help="Path to dd_agent.py.")] = None,
+    remote_dir: Annotated[str, typer.Option("--remote-dir", help="Target Android storage directory.")] = "/sdcard/Download/DroidDeck-Bridge",
+    serial: Annotated[Optional[str], typer.Option("--serial", help="Target ADB device serial.")] = None,
+) -> None:
+    """Push agent/dd_agent.py to the Android device storage for easy launch inside DroidDeck."""
+    cfg = DdbgConfig.load()
+    adb_path = find_adb(cfg.adb_path)
+    if not adb_path:
+        err_console.print("[red]ADB not found.[/red] Install Platform-Tools or configure `ddbg config set --adb <path>`.")
+        raise typer.Exit(code=1)
+
+    src = agent_file or _find_default_agent_script()
+    if src is None or not src.is_file():
+        err_console.print("[red]Could not locate agent/dd_agent.py.[/red] Pass --agent-file explicitly.")
+        raise typer.Exit(code=1)
+
+    try:
+        dev = pick_device(adb_path, serial or cfg.serial)
+        remote_dir_clean = remote_dir.rstrip("/")
+        remote_agent = f"{remote_dir_clean}/dd_agent.py"
+        out = push_file(adb_path, src, remote_agent, serial=dev.serial)
+        console.print(f"[green]Pushed[/green] {src} -> {remote_agent}")
+        if out:
+            console.print(f"[dim]{out}[/dim]")
+
+        start_sh = src.parent / "start_agent.sh"
+        if start_sh.is_file():
+            push_file(adb_path, start_sh, f"{remote_dir_clean}/start_agent.sh", serial=dev.serial)
+
+        # Map /sdcard/... -> ~/Storage/... for DroidDeck's /storage/emulated/0:/root/Storage bind
+        dd_path = remote_agent
+        if dd_path.startswith("/sdcard/"):
+            dd_path = "~/Storage/" + dd_path[len("/sdcard/"):]
+        elif dd_path.startswith("/storage/emulated/0/"):
+            dd_path = "~/Storage/" + dd_path[len("/storage/emulated/0/"):]
+
+        console.print(
+            Panel(
+                f"python3 {dd_path}",
+                title="Run in DroidDeck Desktop Mode Terminal",
+                border_style="cyan",
+            )
+        )
+    except AdbError as exc:
+        err_console.print(f"[red]ADB error:[/red] {exc}")
+        raise typer.Exit(code=1)
+
+
+@app.command()
+def push(
+    path: Annotated[Path, typer.Argument(help="Local .exe file or directory to push.")],
+    app_name: Annotated[Optional[str], typer.Option("--app", "-a", help="Target app name on device.")] = None,
+    clean: Annotated[bool, typer.Option("--clean", help="Delete remote files that no longer exist locally.")] = False,
+    no_adb: Annotated[bool, typer.Option("--no-adb", help="Skip automatic adb forward.")] = False,
+    url: Annotated[Optional[str], typer.Option("--url", help="Override agent URL.")] = None,
+    token: Annotated[Optional[str], typer.Option("--token", help="Override Bearer token.")] = None,
+) -> None:
+    """Incrementally push a local .exe or folder to the DroidDeck workspace."""
+    if not path.exists():
+        err_console.print(f"[red]Path not found:[/red] {path}")
+        raise typer.Exit(code=1)
+
+    resolved_name = app_name or re.sub(r"[^A-Za-z0-9._-]", "_", path.stem)
+    client, _cfg, _target_url = _build_client(url, token, no_adb=no_adb)
+    try:
+        with client:
+            local_files = scan_local_path(path)
+            remote_manifest = client.get_manifest(resolved_name)
+            plan = compute_sync_plan(local_files, remote_manifest, clean=clean)
+
+            if not plan.to_upload and not plan.to_delete:
+                console.print(
+                    f"[green]Up to date[/green] for app [bold]{resolved_name}[/bold] "
+                    f"({len(plan.skipped)} files unchanged, {_format_bytes(sum(f.size for f in plan.skipped))} skipped)."
+                )
+                return
+
+            total_bytes = sum(f.size for f in plan.to_upload)
+            with Progress(
+                SpinnerColumn(),
+                TextColumn("[progress.description]{task.description}"),
+                BarColumn(),
+                TextColumn("{task.completed}/{task.total} files"),
+                TransferSpeedColumn(),
+                console=console,
+            ) as progress:
+                task_id = progress.add_task(f"Syncing {resolved_name}", total=len(plan.to_upload))
+                for lf in plan.to_upload:
+                    progress.update(task_id, description=f"Uploading {lf.rel_path}")
+                    client.upload_file(resolved_name, lf.rel_path, lf.abs_path, sha256=lf.sha256)
+                    progress.advance(task_id)
+
+            deleted_count = 0
+            if plan.to_delete:
+                deleted = client.delete_files(resolved_name, plan.to_delete)
+                deleted_count = len(deleted)
+
+            console.print(
+                f"[green]Synced[/green] [bold]{resolved_name}[/bold]: "
+                f"uploaded {len(plan.to_upload)} ({_format_bytes(total_bytes)}), "
+                f"skipped {len(plan.skipped)}, deleted {deleted_count}."
+            )
+    except (AgentConnectionError, AgentAPIError, ValueError) as exc:
+        err_console.print(f"[red]Push failed:[/red] {exc}")
+        raise typer.Exit(code=1)
+
+
+@app.command()
+def run(
+    target: Annotated[str, typer.Argument(help="Target executable in '<app>/<rel_exe>' format, e.g. demo/demo.exe.")],
+    proton: Annotated[Optional[str], typer.Option("--proton", "-p", help="Proton tool name (default: first detected).")] = None,
+    prefix: Annotated[str, typer.Option("--prefix", help="Isolated Wine prefix name.")] = "default",
+    env: Annotated[Optional[list[str]], typer.Option("--env", "-e", help="Environment override KEY=VALUE (repeatable).")] = None,
+    arg: Annotated[Optional[list[str]], typer.Option("--arg", help="Argument forwarded to the .exe (repeatable).")] = None,
+    mode: Annotated[str, typer.Option("--mode", help="Display mode: gui or headless.")] = "gui",
+    timeout: Annotated[Optional[float], typer.Option("--timeout", "-t", help="Auto-kill timeout in seconds.")] = None,
+    save_log: Annotated[Optional[Path], typer.Option("--save-log", help="Save full remote run log to local file after exit.")] = None,
+    no_adb: Annotated[bool, typer.Option("--no-adb", help="Skip automatic adb forward.")] = False,
+    url: Annotated[Optional[str], typer.Option("--url", help="Override agent URL.")] = None,
+    token: Annotated[Optional[str], typer.Option("--token", help="Override Bearer token.")] = None,
+) -> None:
+    """Run a pushed Windows .exe via DroidDeck Proton and stream live colored logs."""
+    normalized = target.replace("\\", "/").lstrip("/")
+    if "/" not in normalized:
+        err_console.print("[red]Target must be '<app>/<exe_rel_path>', e.g. demo/demo.exe[/red]")
+        raise typer.Exit(code=2)
+    app_name, exe_rel = normalized.split("/", 1)
+    env_map = _parse_env_items(env or [])
+
+    client, _cfg, _target_url = _build_client(url, token, no_adb=no_adb)
+    run_id: str | None = None
+    exit_code: int = 0
+    status: str = "unknown"
+    duration_ms: int = 0
+
+    try:
+        with client:
+            meta = client.start_run(
+                app=app_name,
+                exe=exe_rel,
+                args=arg or [],
+                proton=proton,
+                prefix=prefix,
+                mode=mode,
+                env=env_map,
+                timeout=timeout,
+            )
+            run_id = str(meta["run_id"])
+            console.print(
+                f"[bold cyan]Started run {run_id}[/bold cyan] "
+                f"proton=[bold]{meta.get('proton')}[/bold] prefix={prefix} mode={mode} pid={meta.get('pid')}"
+            )
+
+            try:
+                for ev in client.stream_run(run_id):
+                    if ev.event in ("stdout", "stderr", "proton_log"):
+                        line = str(ev.data.get("line", ""))
+                        console.print(_render_log_line(ev.event, line), soft_wrap=True)
+                    elif ev.event == "system":
+                        msg = str(ev.data.get("message", ""))
+                        console.print(_render_log_line("system", msg), soft_wrap=True)
+                    elif ev.event == "exit":
+                        status = str(ev.data.get("status", "exited"))
+                        raw_code = ev.data.get("exit_code")
+                        exit_code = int(raw_code) if raw_code is not None else 1
+                        duration_ms = int(ev.data.get("duration_ms") or 0)
+                        break
+            except KeyboardInterrupt:
+                console.print("\n[yellow]Ctrl+C detected — killing remote process group...[/yellow]")
+                if run_id:
+                    try:
+                        client.kill_run(run_id)
+                        console.print(f"[yellow]Kill signal delivered to run {run_id}.[/yellow]")
+                    except Exception as exc:
+                        err_console.print(f"[red]Failed to kill remote run:[/red] {exc}")
+                raise typer.Exit(code=130)
+
+            if save_log and run_id:
+                log_text = client.get_run_log(run_id)
+                save_log.parent.mkdir(parents=True, exist_ok=True)
+                save_log.write_text(log_text, encoding="utf-8")
+                console.print(f"[dim]Saved full log to {save_log}[/dim]")
+
+        style = "green" if (status == "exited" and exit_code == 0) else "red"
+        console.print(
+            f"[{style}]Run {run_id} finished: status={status} exit_code={exit_code} duration={duration_ms / 1000:.2f}s[/{style}]"
+        )
+        if exit_code != 0:
+            raise typer.Exit(code=exit_code if 0 < exit_code <= 255 else 1)
+    except (AgentConnectionError, AgentAPIError) as exc:
+        err_console.print(f"[red]Run failed:[/red] {exc}")
+        raise typer.Exit(code=1)
+
+
+@app.command()
+def kill(
+    run_id: Annotated[str, typer.Argument(help="Run ID to terminate.")],
+    no_adb: Annotated[bool, typer.Option("--no-adb")] = False,
+    url: Annotated[Optional[str], typer.Option("--url")] = None,
+    token: Annotated[Optional[str], typer.Option("--token")] = None,
+) -> None:
+    """Terminate an active remote run and clean up its Wine/FEX process group."""
+    client, _cfg, _target_url = _build_client(url, token, no_adb=no_adb)
+    try:
+        with client:
+            res = client.kill_run(run_id)
+        console.print(f"[yellow]Killed[/yellow] run {run_id} (status={res.get('status')}).")
+    except (AgentConnectionError, AgentAPIError) as exc:
+        err_console.print(f"[red]Kill failed:[/red] {exc}")
+        raise typer.Exit(code=1)
+
+
+@app.command()
+def runs(
+    no_adb: Annotated[bool, typer.Option("--no-adb")] = False,
+    url: Annotated[Optional[str], typer.Option("--url")] = None,
+    token: Annotated[Optional[str], typer.Option("--token")] = None,
+) -> None:
+    """List recent runs recorded by the device agent."""
+    client, _cfg, _target_url = _build_client(url, token, no_adb=no_adb)
+    try:
+        with client:
+            items = client.list_runs()
+        table = Table(title="Device Runs")
+        table.add_column("Run ID", style="cyan")
+        table.add_column("Target")
+        table.add_column("Status")
+        table.add_column("Exit")
+        table.add_column("Duration")
+        for r in items:
+            dur = f"{int(r.get('duration_ms') or 0) / 1000:.2f}s"
+            table.add_row(
+                str(r.get("run_id")),
+                f"{r.get('app')}/{r.get('exe')}",
+                str(r.get("status")),
+                str(r.get("exit_code")),
+                dur,
+            )
+        console.print(table)
+    except (AgentConnectionError, AgentAPIError) as exc:
+        err_console.print(f"[red]Failed to list runs:[/red] {exc}")
+        raise typer.Exit(code=1)
+
+
+@apps_app.command("list")
+def apps_list(
+    no_adb: Annotated[bool, typer.Option("--no-adb")] = False,
+    url: Annotated[Optional[str], typer.Option("--url")] = None,
+    token: Annotated[Optional[str], typer.Option("--token")] = None,
+) -> None:
+    """List uploaded apps on the device."""
+    client, _cfg, _target_url = _build_client(url, token, no_adb=no_adb)
+    try:
+        with client:
+            items = client.list_apps()
+        table = Table(title="Uploaded Apps")
+        table.add_column("App", style="bold")
+        table.add_column("Files", justify="right")
+        table.add_column("Size", justify="right")
+        for item in items:
+            table.add_row(
+                str(item["name"]),
+                str(item["file_count"]),
+                _format_bytes(int(item["total_bytes"])),
+            )
+        console.print(table)
+    except (AgentConnectionError, AgentAPIError) as exc:
+        err_console.print(f"[red]Failed to list apps:[/red] {exc}")
+        raise typer.Exit(code=1)
+
+
+@apps_app.command("rm")
+def apps_rm(
+    name: Annotated[str, typer.Argument(help="App name to delete.")],
+    no_adb: Annotated[bool, typer.Option("--no-adb")] = False,
+    url: Annotated[Optional[str], typer.Option("--url")] = None,
+    token: Annotated[Optional[str], typer.Option("--token")] = None,
+) -> None:
+    """Delete an uploaded app from the device workspace."""
+    client, _cfg, _target_url = _build_client(url, token, no_adb=no_adb)
+    try:
+        with client:
+            client.delete_app(name)
+        console.print(f"[green]Deleted app[/green] {name}")
+    except (AgentConnectionError, AgentAPIError) as exc:
+        err_console.print(f"[red]Failed to delete app:[/red] {exc}")
+        raise typer.Exit(code=1)
+
+
+@prefix_app.command("list")
+def prefix_list(
+    no_adb: Annotated[bool, typer.Option("--no-adb")] = False,
+    url: Annotated[Optional[str], typer.Option("--url")] = None,
+    token: Annotated[Optional[str], typer.Option("--token")] = None,
+) -> None:
+    """List Wine/Proton prefixes on the device."""
+    client, _cfg, _target_url = _build_client(url, token, no_adb=no_adb)
+    try:
+        with client:
+            items = client.list_prefixes()
+        table = Table(title="Wine Prefixes")
+        table.add_column("Name", style="bold")
+        table.add_column("Files", justify="right")
+        table.add_column("Size", justify="right")
+        table.add_column("Path")
+        for item in items:
+            table.add_row(
+                str(item["name"]),
+                str(item["file_count"]),
+                _format_bytes(int(item["total_bytes"])),
+                str(item["path"]),
+            )
+        console.print(table)
+    except (AgentConnectionError, AgentAPIError) as exc:
+        err_console.print(f"[red]Failed to list prefixes:[/red] {exc}")
+        raise typer.Exit(code=1)
+
+
+@prefix_app.command("reset")
+def prefix_reset(
+    name: Annotated[str, typer.Argument(help="Prefix name to reset.")],
+    no_adb: Annotated[bool, typer.Option("--no-adb")] = False,
+    url: Annotated[Optional[str], typer.Option("--url")] = None,
+    token: Annotated[Optional[str], typer.Option("--token")] = None,
+) -> None:
+    """Wipe and recreate an isolated Wine/Proton prefix."""
+    client, _cfg, _target_url = _build_client(url, token, no_adb=no_adb)
+    try:
+        with client:
+            res = client.reset_prefix(name)
+        console.print(f"[green]Reset prefix[/green] {name} ({res.get('path')})")
+    except (AgentConnectionError, AgentAPIError) as exc:
+        err_console.print(f"[red]Failed to reset prefix:[/red] {exc}")
+        raise typer.Exit(code=1)
+
+
+@prefix_app.command("rm")
+def prefix_rm(
+    name: Annotated[str, typer.Argument(help="Prefix name to delete.")],
+    no_adb: Annotated[bool, typer.Option("--no-adb")] = False,
+    url: Annotated[Optional[str], typer.Option("--url")] = None,
+    token: Annotated[Optional[str], typer.Option("--token")] = None,
+) -> None:
+    """Delete an isolated Wine/Proton prefix."""
+    client, _cfg, _target_url = _build_client(url, token, no_adb=no_adb)
+    try:
+        with client:
+            client.delete_prefix(name)
+        console.print(f"[green]Deleted prefix[/green] {name}")
+    except (AgentConnectionError, AgentAPIError) as exc:
+        err_console.print(f"[red]Failed to delete prefix:[/red] {exc}")
+        raise typer.Exit(code=1)
+
+
+@config_app.command("show")
+def config_show() -> None:
+    """Display active ddbg configuration."""
+    cfg = DdbgConfig.load()
+    table = Table(title=f"Config ({DEFAULT_CONFIG_PATH})")
+    table.add_column("Key", style="bold")
+    table.add_column("Value")
+    table.add_row("agent_url", cfg.agent_url)
+    table.add_row("token", "***set***" if cfg.token else "(none)")
+    table.add_row("adb_path", cfg.adb_path or "(auto-detect)")
+    table.add_row("scrcpy_path", cfg.scrcpy_path or "(auto-detect)")
+    table.add_row("serial", cfg.serial or "(auto)")
+    table.add_row("local_port", str(cfg.local_port))
+    table.add_row("remote_port", str(cfg.remote_port))
+    console.print(table)
+
+
+@config_app.command("set")
+def config_set(
+    url: Annotated[Optional[str], typer.Option("--url", help="Default agent URL.")] = None,
+    token: Annotated[Optional[str], typer.Option("--token", help="Bearer token (use empty string to clear).")] = None,
+    adb: Annotated[Optional[str], typer.Option("--adb", help="Explicit adb executable path.")] = None,
+    scrcpy: Annotated[Optional[str], typer.Option("--scrcpy", help="Explicit scrcpy executable path.")] = None,
+    serial: Annotated[Optional[str], typer.Option("--serial", help="Default ADB device serial.")] = None,
+) -> None:
+    """Update saved ddbg configuration."""
+    cfg = DdbgConfig.load()
+    if url is not None:
+        cfg.agent_url = url
+    if token is not None:
+        cfg.token = token or None
+    if adb is not None:
+        cfg.adb_path = adb or None
+    if scrcpy is not None:
+        cfg.scrcpy_path = scrcpy or None
+    if serial is not None:
+        cfg.serial = serial or None
+    saved = cfg.save()
+    console.print(f"[green]Saved configuration[/green] to {saved}")
