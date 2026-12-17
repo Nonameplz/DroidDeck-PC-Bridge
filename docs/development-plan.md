@@ -144,7 +144,8 @@ flowchart LR
   - `ddbg kill <run_id>`、`ddbg runs`、`ddbg apps list|rm`、`ddbg prefix list|reset|rm`。
 - [ ] **1.4 单元测试与真机闭环验证**
   - [x] 编写 `tests/test_agent_api.py`、`tests/test_adb.py`、`tests/test_cli_e2e.py`，在本地使用 `--mock` 模式跑通完整 CLI 回归（7/7 通过）。
-  - [ ] **真机实测**：部署 `dd_agent.py` 至 DroidDeck，分别跑通 1 个无头 CLI `.exe` 和 1 个简单 Win32 GUI `.exe`，确认退出码、日志流、强杀清理均符合预期。
+  - [x] **真机部署**：已实测通过 `ddbg deploy` 将 `agent/dd_agent.py`（及 `start_agent.sh`）推送至 REDMI K80 `/sdcard/Download/DroidDeck-Bridge/`。
+  - [ ] **真机运行实测**：在 DroidDeck 桌面终端启动 `python3 ~/Storage/Download/DroidDeck-Bridge/dd_agent.py`，执行 `ddbg doctor` 验证通道，并分别跑通 1 个无头 CLI `.exe` 和 1 个简单 Win32 GUI `.exe`，确认退出码、日志流、强杀清理均符合预期。
 
 **阶段交付标准**：开发者在 Windows 终端敲 `ddbg push` + `ddbg run` 即可像本地调试一样在 DroidDeck 真机运行 `.exe` 并实时看日志。
 
