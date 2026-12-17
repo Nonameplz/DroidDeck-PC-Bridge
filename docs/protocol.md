@@ -154,6 +154,7 @@
   "proton": "DroidDeck-Proton 11-19.1",
   "prefix": "default",
   "mode": "gui",
+  "verb": "wine",
   "env": {
     "PROTON_LOG": "1",
     "WINEDEBUG": "+err"

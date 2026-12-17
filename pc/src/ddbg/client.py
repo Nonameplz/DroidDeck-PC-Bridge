@@ -149,6 +149,7 @@ class AgentClient:
         proton: str | None = None,
         prefix: str = "default",
         mode: str = "gui",
+        verb: str = "wine",
         env: dict[str, str] | None = None,
         timeout: float | None = None,
     ) -> dict[str, object]:
@@ -158,6 +159,7 @@ class AgentClient:
             "args": args or [],
             "prefix": prefix,
             "mode": mode,
+            "verb": verb,
             "env": env or {},
         }
         if proton:

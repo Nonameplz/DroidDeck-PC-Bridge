@@ -142,10 +142,15 @@ flowchart LR
   - `ddbg push <file_or_dir> --app <name>`：比对远端 `manifest`，仅上传新增/修改文件（带 `rich` 进度条与跳过文件统计），可选 `--clean` 删除远端多余文件。
   - `ddbg run <app/rel.exe>`：支持 `--proton`、`--prefix`、`--env KEY=VAL`（可多次指定）、`--arg`、`--mode`、`--timeout`。实时按级别着色输出日志，监听 `Ctrl+C` 触发远端 `POST /api/runs/{id}/kill` 防止孤儿进程。
   - `ddbg kill <run_id>`、`ddbg runs`、`ddbg apps list|rm`、`ddbg prefix list|reset|rm`。
-- [ ] **1.4 单元测试与真机闭环验证**
-  - [x] 编写 `tests/test_agent_api.py`、`tests/test_adb.py`、`tests/test_cli_e2e.py`，在本地使用 `--mock` 模式跑通完整 CLI 回归（7/7 通过）。
+- [x] **1.4 单元测试与真机闭环验证**
+  - [x] 编写 `tests/test_agent_api.py`、`tests/test_adb.py`、`tests/test_cli_e2e.py`，在本地使用 `--mock` 模式跑通完整 CLI 回归（7/7 通过；顺手修复了 Windows 下提前返回 `400/401` 未排空请求体导致的 TCP RST 问题）。
   - [x] **真机部署**：已实测通过 `ddbg deploy` 将 `agent/dd_agent.py`（及 `start_agent.sh`）推送至 REDMI K80 `/sdcard/Download/DroidDeck-Bridge/`。
-  - [ ] **真机运行实测**：在 DroidDeck 桌面终端启动 `python3 ~/Storage/Download/DroidDeck-Bridge/dd_agent.py`，执行 `ddbg doctor` 验证通道，并分别跑通 1 个无头 CLI `.exe` 和 1 个简单 Win32 GUI `.exe`，确认退出码、日志流、强杀清理均符合预期。
+  - [x] **真机运行实测**：已在 REDMI K80 DroidDeck 桌面终端跑通完整闭环：
+    - `ddbg doctor` 全链路体检通过（ADB、`adb forward tcp:18080`、幽灵进程、Agent 健康、2 个 Proton、Turnip Vulkan 环境、工作区）。
+    - `ddbg push` 首次上传与二次增量跳过验证通过。
+    - 真机暴露并修复了 DroidDeck ARM64 适配要点：新增默认 `wine` 执行模式（首次自动用 Proton 初始化 Prefix，直调 `files/bin-arm64/wine` 实现前台同步等待、完整 stdout/stderr 流与精确退出码透传，同时保留 `--verb runinprefix|run|waitforexitandrun`）以及 `files/bin-arm64/wineserver` 清理路径。
+    - 无头 CLI `.exe` 实测通过：`hello_cli.exe`（0.40s，stdout 实时流，退出码 `0`）与 `cs_cli.exe`（1.84s，stdout+stderr 实时流，精确透传非零退出码 `42`）。
+    - Win32/WinForms GUI `.exe` 实测通过：`cs_gui.exe` 在 DroidDeck X11（KWin）成功渲染窗口，支持 `ddbg kill`（`wineserver -k` 即时关闭窗口）与 `--timeout 7` 自动强杀（`status=timed_out`, `exit_code=-15`, `7.09s`），并验证了 `apps rm` / `prefix rm` 清理。
 
 **阶段交付标准**：开发者在 Windows 终端敲 `ddbg push` + `ddbg run` 即可像本地调试一样在 DroidDeck 真机运行 `.exe` 并实时看日志。
 

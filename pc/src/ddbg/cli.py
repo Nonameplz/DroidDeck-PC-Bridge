@@ -380,6 +380,7 @@ def run(
     env: Annotated[Optional[list[str]], typer.Option("--env", "-e", help="Environment override KEY=VALUE (repeatable).")] = None,
     arg: Annotated[Optional[list[str]], typer.Option("--arg", help="Argument forwarded to the .exe (repeatable).")] = None,
     mode: Annotated[str, typer.Option("--mode", help="Display mode: gui or headless.")] = "gui",
+    verb: Annotated[str, typer.Option("--verb", help="Runner mode: wine (default, direct Proton Wine with exact exit code & foreground wait), runinprefix, run, or waitforexitandrun.")] = "wine",
     timeout: Annotated[Optional[float], typer.Option("--timeout", "-t", help="Auto-kill timeout in seconds.")] = None,
     save_log: Annotated[Optional[Path], typer.Option("--save-log", help="Save full remote run log to local file after exit.")] = None,
     no_adb: Annotated[bool, typer.Option("--no-adb", help="Skip automatic adb forward.")] = False,
@@ -409,6 +410,7 @@ def run(
                 proton=proton,
                 prefix=prefix,
                 mode=mode,
+                verb=verb,
                 env=env_map,
                 timeout=timeout,
             )

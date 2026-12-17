@@ -443,11 +443,32 @@ class AgentState:
         available = ", ".join(p["name"] for p in protons)
         raise FileNotFoundError(f"Proton {requested!r} not found. Available: {available}")
 
+    def _find_wine(self, proton: dict[str, str]) -> str | None:
+        if self.mock:
+            return None
+        pdir = Path(proton["dir"])
+        for rel in (
+            "files/bin-arm64/wine",
+            "files/bin/wine",
+            "files/bin/wine64",
+            "dist/bin/wine",
+            "bin/wine",
+        ):
+            cand = pdir / rel
+            if cand.is_file():
+                return str(cand)
+        return shutil.which("wine")
+
     def _find_wineserver(self, proton: dict[str, str]) -> str | None:
         if self.mock:
             return None
         pdir = Path(proton["dir"])
-        for rel in ("files/bin/wineserver", "dist/bin/wineserver", "bin/wineserver"):
+        for rel in (
+            "files/bin-arm64/wineserver",
+            "files/bin/wineserver",
+            "dist/bin/wineserver",
+            "bin/wineserver",
+        ):
             cand = pdir / rel
             if cand.is_file():
                 return str(cand)
@@ -476,6 +497,33 @@ class AgentState:
         except Exception:
             pass
 
+    def _ensure_proton_prefix(
+        self,
+        proton: dict[str, str],
+        prefix_dir: Path,
+        env: dict[str, str],
+    ) -> None:
+        pfx = prefix_dir / "pfx"
+        if (pfx / "system.reg").is_file():
+            return
+        proton_script = proton["proton_script"]
+        init_cmd = (
+            [proton_script, "runinprefix", "cmd", "/c", "exit"]
+            if os.access(proton_script, os.X_OK)
+            else [sys.executable, proton_script, "runinprefix", "cmd", "/c", "exit"]
+        )
+        try:
+            subprocess.run(
+                init_cmd,
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=90,
+                check=False,
+            )
+        except Exception:
+            pass
+
     def start_run(self, body: dict[str, object]) -> RunRecord:
         app = validate_segment_name(str(body.get("app", "")), "app")
         exe_rel = str(body.get("exe", ""))
@@ -498,6 +546,10 @@ class AgentState:
         mode = str(body.get("mode") or "gui").lower()
         if mode not in ("gui", "headless"):
             raise ValueError("mode must be 'gui' or 'headless'")
+
+        verb = str(body.get("verb") or "wine").lower()
+        if verb not in ("wine", "runinprefix", "run", "waitforexitandrun"):
+            raise ValueError("verb must be 'wine', 'runinprefix', 'run', or 'waitforexitandrun'")
 
         timeout_raw = body.get("timeout")
         timeout: float | None = None
@@ -531,10 +583,23 @@ class AgentState:
             cmd = [sys.executable, "-c", MOCK_RUNNER_CODE, str(exe_path), *args]
         else:
             proton_script = proton["proton_script"]
-            if os.access(proton_script, os.X_OK):
-                base_cmd = [proton_script, "run", str(exe_path), *args]
+            wine_bin = self._find_wine(proton) if verb == "wine" else None
+            if verb == "wine" and wine_bin:
+                self._ensure_proton_prefix(proton, prefix_dir, env)
+                env["WINEPREFIX"] = str(prefix_dir / "pfx")
+                wine_dir = str(Path(wine_bin).parent)
+                env["PATH"] = f"{wine_dir}:{env.get('PATH', '')}" if env.get("PATH") else wine_dir
+                if env.get("PROTON_LOG") == "1" and "WINEDEBUG" not in env:
+                    env["WINEDEBUG"] = (
+                        "+timestamp,+pid,+tid,+seh,+unwind,+threadname,+debugstr,+loaddll,+mscoree"
+                    )
+                base_cmd = [wine_bin, str(exe_path), *args]
             else:
-                base_cmd = [sys.executable, proton_script, "run", str(exe_path), *args]
+                proton_verb = "runinprefix" if verb == "wine" else verb
+                if os.access(proton_script, os.X_OK):
+                    base_cmd = [proton_script, proton_verb, str(exe_path), *args]
+                else:
+                    base_cmd = [sys.executable, proton_script, proton_verb, str(exe_path), *args]
 
             if mode == "headless":
                 xvfb = shutil.which("xvfb-run")
@@ -758,6 +823,11 @@ class AgentState:
                         os.killpg(proc.pid, signal.SIGKILL)
                     except ProcessLookupError:
                         pass
+                    if proc.poll() is None:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
             else:
                 try:
                     proc.terminate()
@@ -800,7 +870,29 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
         ts = time.strftime("%H:%M:%S")
         sys.stderr.write(f"[{ts}] {self.address_string()} {fmt % args}\n")
 
+    def _drain_unread_body(self, max_bytes: int = 1024 * 1024) -> None:
+        raw_len = self.headers.get("Content-Length")
+        if not raw_len:
+            return
+        try:
+            content_length = int(raw_len)
+        except ValueError:
+            return
+        remaining = content_length - getattr(self, "_body_bytes_read", 0)
+        if remaining <= 0 or remaining > max_bytes:
+            return
+        try:
+            while remaining > 0:
+                chunk = self.rfile.read(min(UPLOAD_CHUNK_SIZE, remaining))
+                if not chunk:
+                    break
+                self._body_bytes_read = getattr(self, "_body_bytes_read", 0) + len(chunk)
+                remaining -= len(chunk)
+        except OSError:
+            pass
+
     def _send_json(self, status: int, payload: object) -> None:
+        self._drain_unread_body()
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.close_connection = True
         self.send_response(status)
@@ -809,6 +901,7 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(raw)
+        self.wfile.flush()
 
     def _send_error_json(self, status: int, code: str, message: str) -> None:
         self._send_json(status, {"error": code, "message": message})
@@ -818,6 +911,7 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
         if length <= 0:
             return {}
         raw = self.rfile.read(length)
+        self._body_bytes_read = getattr(self, "_body_bytes_read", 0) + len(raw)
         data = json.loads(raw.decode("utf-8"))
         if not isinstance(data, dict):
             raise ValueError("JSON body must be an object")
@@ -839,6 +933,7 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
         return False
 
     def _route(self, method: str) -> None:
+        self._body_bytes_read = 0
         parsed = urllib.parse.urlsplit(self.path)
         path = urllib.parse.unquote(parsed.path).rstrip("/") or "/"
         query = urllib.parse.parse_qs(parsed.query)
@@ -937,6 +1032,7 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                                 chunk = self.rfile.read(min(UPLOAD_CHUNK_SIZE, remaining))
                                 if not chunk:
                                     raise ValueError("Unexpected EOF while reading upload body")
+                                self._body_bytes_read += len(chunk)
                                 out.write(chunk)
                                 digest.update(chunk)
                                 remaining -= len(chunk)
