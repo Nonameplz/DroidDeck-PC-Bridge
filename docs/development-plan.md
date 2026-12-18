@@ -160,39 +160,24 @@ flowchart LR
 
 目标：补齐可视化交互调试体验、100% 还原 DroidDeck 运行环境，并让常见 Proton/Wine/Vulkan 报错“自动说人话”。
 
-- [ ] **2.1 环境快照抓取器 (`agent/env_capture.sh`) 与调试预设 (`presets.py`)**
-  - 编写 `env_capture.sh`：挂在 DroidDeck/Steam 任意真实启动项前（`env_capture.sh %command%`），自动过滤无关易变变量并导出完整环境 JSON 到 Agent 目录，确保独立命令行执行与真实会话 100% 一致。
-  - 内置开箱即用调试预设：
+- [x] **2.1 环境快照抓取器 (`agent/env_capture.sh`) 与调试预设 (`presets.py`)**
+  - 编写 `env_capture.sh`：挂在 DroidDeck/Steam 任意真实启动项前（`env_capture.sh %command%`），自动过滤无关易变变量并原子写入 `env_snapshot.json`（同时尽力热同步到运行中的 Agent；`dd_agent.py` 亦支持按 mtime 自动重载，且 `ddbg deploy` 一并下发）。
+  - 内置开箱即用调试预设（支持 `ddbg presets` 查看、`ddbg run --preset` 叠加及 Web 端勾选）：
     - `standard`：默认纯净环境
     - `wine-debug`：`PROTON_LOG=1`, `WINEDEBUG=+err,+loaddll`
     - `dxvk-debug`：`DXVK_HUD=full`, `DXVK_LOG_LEVEL=info`
     - `wined3d-fallback`：`PROTON_USE_WINED3D=1`
     - `no-esync-fsync`：`PROTON_NO_ESYNC=1`, `PROTON_NO_FSYNC=1`
-- [ ] **2.2 Proton/Wine/Vulkan 日志自动归因引擎 (`analyzer.py`)**
-  - 设计可扩展的规则匹配引擎，覆盖高频故障模式并附带可执行的修复建议：
-    - **DLL 缺失**：`err:module:import_dll` / `failed to load`（识别 `vcruntime140`, `msvcp140`, `mfc*`, `d3dcompiler_*`, `api-ms-win-*` 等，提示补齐文件或 `WINEDLLOVERRIDES`）。
-    - **.NET / Mono 运行时问题**：提示安装 Wine Mono 或 `.NET Desktop Runtime`。
-    - **Vulkan / Turnip 异常**：`VK_ERROR_*`、ICD 缺失、设备创建失败，提示检查 `VK_ICD_FILENAMES` 或切 `wined3d-fallback` 对比排查。
-    - **显示与窗口问题**：`cannot open display` / X11 / Wayland 错误，提示检查会话模式。
-    - **异常退出码语义化**：`137`（SIGKILL → 提示幽灵进程查杀或 OOM）、`139`（SIGSEGV → FEX 转译或空指针崩溃）、`127`（缺失二进制/动态库）。
-    - **大小写与路径问题**：识别 `file not found` 并提示 Linux 大小写敏感风险。
-  - CLI 运行结束后自动打印“诊断摘要”，Web 端实时增量高亮显示。
-- [ ] **2.3 PC 端本地桥接服务 (`ddbg ui` / `server.py`)**
-  - 基于 FastAPI + Uvicorn 启动本地 Web 服务（默认 `127.0.0.1:8088`，支持 `--open` 自动打开浏览器）。
-  - 代理转发至设备端 Agent API 与 SSE 日志流。
-  - 暴露 PC 本机独占能力接口：
-    - `POST /local/scrcpy/start`（一键拉起 `scrcpy` 投屏窗口，自动适配 USB 设备）
-    - `GET /local/logcat/stream`（SSE 推送过滤后的 `adb logcat` 流，用于排查宿主机层 Vulkan/OOM/杀进程问题）
-    - `POST /local/screencap`（调用 `adb exec-out screencap -p` 抓真机截图并回传浏览器预览）
-- [ ] **2.4 Web 控制台前端 (`web/`)**
-  - 使用 Vite + React + TypeScript 构建，产物编译到 `pc/src/ddbg/static/`。
-  - **界面模块规划**：
-    1. **顶部状态栏**：USB/Wi-Fi 连接指示、真机 Proton 列表、环境快照加载状态、磁盘余量、一键 `scrcpy` 投屏与真机截屏按钮。
-    2. **左侧推包与运行配置区**：拖拽上传 `.exe` / 文件夹 / `.zip`、已上传应用与可执行文件树选择、Proton 版本与 Prefix 管理（新建/重置/删除）、预设快捷勾选 + 自定义环境变量 KV 编辑器、运行 / 强杀按钮。
-    3. **右侧三功能工作台**：
-       - **实时日志面板**：虚拟列表渲染（轻松承载数万行 `PROTON_LOG` 不卡顿）、按 `stdout`/`stderr`/`err:`/`fixme:`/`warn:` 快速筛选、关键字/正则搜索、自动滚动锁定、一键导出 `.log`。
-       - **智能归因面板**：按严重级别分类展示诊断卡片，点击可定位对应原始日志行。
-       - **`adb logcat` 联动面板**：按 DroidDeck / Vulkan / Turnip / FEX / ActivityManager 预设过滤器实时监控系统层事件。
+- [x] **2.2 Proton/Wine/Vulkan 日志自动归因引擎 (`analyzer.py`)**
+  - 已实现可扩展规则匹配引擎，覆盖 DLL 缺失（`vcruntime*`/`msvcp*`/`mfc*`/`d3dcompiler_*`/`api-ms-win-*`）、.NET/Mono、Vulkan/Turnip、X11/Wayland 显示驱动、大小写与路径、esync/fsync/FD 异常、异常退出码语义化（`137`/`139`/`134`/`127`/超时）以及 DroidDeck 常见 Android Binder 噪声提示。
+  - CLI 运行结束后自动打印“诊断摘要”（支持 `--no-analyze` 关闭及 `ddbg analyze <run_id_or_file>` 离线/远端复盘），Web 端实时增量更新并支持点击跳转定位原始日志行；补充 `tests/fixtures/` 样例及 `tests/test_analyzer.py`、`tests/test_presets.py`、`tests/test_sync.py`。
+- [x] **2.3 PC 端本地桥接服务 (`ddbg ui` / `server.py` + `scrcpy.py`)**
+  - 基于 FastAPI + Uvicorn 启动本地 Web 服务（默认 `127.0.0.1:8088`，支持 `--host`/`--port`/`--open` 自动打开浏览器）。
+  - 代理转发 `/api/*` REST 与 `/api/runs/{id}/stream` SSE 日志流，并新增 `/local/apps/{app}/upload-batch`（支持多文件/文件夹/`.zip` 解压与 zip-slip 防护 + SHA256 增量跳过）。
+  - 暴露 PC 本机独占能力接口：`/local/status`、`/local/presets`、`/local/analyze`、`/local/scrcpy/start|stop`、`/local/logcat/stream`（SSE 实时过滤）、`/local/screencap`（PNG 截屏回传）；补充 `tests/test_server.py` 集成测试。
+- [x] **2.4 Web 控制台前端 (`web/`)**
+  - 使用 Vite + React + TypeScript 构建，产物编译到 `pc/src/ddbg/static/`（运行期零 Node 依赖）。
+  - 已实现顶部状态栏（USB/LAN 指示、Proton 列表、环境快照状态、磁盘余量、一键 `scrcpy` 投屏与真机截屏预览弹窗）、左侧推包与运行配置区（拖拽/选择 `.exe`/文件夹/`.zip`、应用与 `.exe` 选择、Proton/verb/mode、Prefix 新建/重置/删除、预设勾选、自定义环境变量 KV、运行/强杀与最近任务列表）、右侧三功能工作台（虚拟滚动实时日志 + 筛选/正则/导出、智能归因卡片 + 点击跳转高亮、`adb logcat` 预设过滤联动面板）。
 
 **阶段交付标准**：执行 `ddbg ui` 打开浏览器即可完成推包、调参、实时看日志、看自动归因、一键开 `scrcpy` 交互与 `logcat` 联合排错。
 

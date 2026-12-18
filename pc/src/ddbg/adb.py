@@ -241,3 +241,48 @@ def push_file(
     if proc.returncode != 0:
         raise AdbError(proc.stderr.strip() or proc.stdout.strip() or f"adb push {local_path} failed")
     return proc.stdout.strip()
+
+
+LOGCAT_PRESETS: dict[str, dict[str, str]] = {
+    "all": {
+        "label": "All",
+        "pattern": "",
+        "description": "全部 logcat 事件（不按关键字过滤）。",
+    },
+    "droiddeck": {
+        "label": "DroidDeck",
+        "pattern": r"droiddeck|com\.droiddeck|proton|wine|fex|turnip|ntsync",
+        "description": "DroidDeck 容器、Proton、Wine、FEX 与 Turnip 相关日志。",
+    },
+    "vulkan": {
+        "label": "Vulkan / Turnip",
+        "pattern": r"vulkan|vk_|turnip|freedreno|adreno|dxvk|vkd3d|mesa|kgsl",
+        "description": "Vulkan、Turnip、Adreno GPU 驱动与 DXVK/VKD3D 事件。",
+    },
+    "fex": {
+        "label": "FEX / Wine",
+        "pattern": r"fex|wine|proton|ntsync|esync|fsync|sigsegv|sigabrt|tombstone",
+        "description": "FEX 转译、Wine 线程同步与原生崩溃信号。",
+    },
+    "activity": {
+        "label": "ActivityManager / OOM",
+        "pattern": r"ActivityManager|lowmemorykiller|lmkd|PhantomProcess|ProcessRecord|OutOfMemory|am_kill|am_proc_died",
+        "description": "Android 进程管理、幽灵进程查杀与 OOM 回收事件。",
+    },
+}
+
+
+def screencap(adb_path: str, serial: str | None = None, timeout: float = 15.0) -> bytes:
+    """Capture a PNG screenshot from the Android device via `adb exec-out screencap -p`."""
+    cmd = [adb_path]
+    if serial:
+        cmd.extend(["-s", serial])
+    cmd.extend(["exec-out", "screencap", "-p"])
+    proc = subprocess.run(cmd, capture_output=True, timeout=timeout, check=False)
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise AdbError(err or "adb screencap failed")
+    data = proc.stdout
+    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise AdbError("adb screencap did not return valid PNG data")
+    return data

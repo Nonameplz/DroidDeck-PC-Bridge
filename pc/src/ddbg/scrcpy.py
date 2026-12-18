@@ -1,0 +1,122 @@
+"""scrcpy discovery and child process lifecycle manager."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import threading
+
+
+def find_scrcpy(configured_path: str | None = None) -> str | None:
+    if configured_path:
+        p = Path(configured_path).expanduser()
+        if p.is_file():
+            return str(p)
+
+    in_path = shutil.which("scrcpy")
+    if in_path:
+        return in_path
+
+    if os.name == "nt":
+        local_app = Path(os.environ.get("LOCALAPPDATA", ""))
+        candidates: list[Path] = [
+            local_app / "Microsoft" / "WinGet" / "Links" / "scrcpy.exe",
+            Path(r"C:\scrcpy\scrcpy.exe"),
+        ]
+        winget_pkgs = local_app / "Microsoft" / "WinGet" / "Packages"
+        if winget_pkgs.is_dir():
+            for pkg in winget_pkgs.glob("Genymobile.scrcpy*"):
+                for found in pkg.glob("**/scrcpy.exe"):
+                    candidates.append(found)
+        for cand in candidates:
+            if cand.is_file():
+                return str(cand)
+
+    return None
+
+
+class ScrcpyManager:
+    """Manages a single local scrcpy mirror process for the Web UI."""
+
+    def __init__(self, configured_path: str | None = None) -> None:
+        self._configured_path = configured_path
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._serial: str | None = None
+
+    def _is_running_unlocked(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
+    def status(self) -> dict[str, object]:
+        binary = find_scrcpy(self._configured_path)
+        with self._lock:
+            running = self._is_running_unlocked()
+            pid = self._proc.pid if running and self._proc is not None else None
+            serial = self._serial if running else None
+            if not running:
+                self._proc = None
+                self._serial = None
+        return {
+            "available": binary is not None,
+            "binary": binary,
+            "running": running,
+            "pid": pid,
+            "serial": serial,
+        }
+
+    def start(self, serial: str | None = None, window_title: str = "DroidDeck-PC-Bridge") -> dict[str, object]:
+        binary = find_scrcpy(self._configured_path)
+        if not binary:
+            raise FileNotFoundError(
+                "scrcpy executable not found. Install scrcpy or run `ddbg config set --scrcpy <path>`."
+            )
+
+        with self._lock:
+            if self._is_running_unlocked():
+                return {
+                    "started": False,
+                    "already_running": True,
+                    "pid": self._proc.pid if self._proc else None,
+                    "serial": self._serial,
+                    "binary": binary,
+                }
+
+            cmd = [binary, "--window-title", window_title, "--no-audio"]
+            if serial:
+                cmd.extend(["-s", serial])
+
+            popen_kwargs: dict[str, object] = {
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+            }
+            if os.name == "nt":
+                popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+            self._proc = subprocess.Popen(cmd, **popen_kwargs)
+            self._serial = serial
+            return {
+                "started": True,
+                "already_running": False,
+                "pid": self._proc.pid,
+                "serial": serial,
+                "binary": binary,
+            }
+
+    def stop(self) -> dict[str, object]:
+        with self._lock:
+            proc = self._proc
+            self._proc = None
+            self._serial = None
+        if proc is None or proc.poll() is not None:
+            return {"stopped": False, "was_running": False}
+        try:
+            proc.terminate()
+            proc.wait(timeout=3.0)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        return {"stopped": True, "was_running": True}

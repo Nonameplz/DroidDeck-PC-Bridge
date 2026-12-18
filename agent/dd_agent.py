@@ -366,14 +366,18 @@ class AgentState:
         self._runs_lock = threading.Lock()
         self.runs: dict[str, RunRecord] = {}
         self._snapshot_lock = threading.Lock()
+        self._snapshot_mtime: float | None = None
         self.env_snapshot: dict[str, str] = self._load_snapshot()
 
     def _load_snapshot(self) -> dict[str, str]:
         if not self.snapshot_path.is_file():
+            self._snapshot_mtime = None
             return {}
         try:
+            st = self.snapshot_path.stat()
             data = json.loads(self.snapshot_path.read_text(encoding="utf-8"))
             if isinstance(data, dict):
+                self._snapshot_mtime = st.st_mtime
                 return {str(k): str(v) for k, v in data.items()}
         except (OSError, ValueError):
             pass
@@ -387,10 +391,24 @@ class AgentState:
                 json.dumps(cleaned, indent=2, ensure_ascii=False),
                 encoding="utf-8",
             )
+            try:
+                self._snapshot_mtime = self.snapshot_path.stat().st_mtime
+            except OSError:
+                self._snapshot_mtime = None
         return cleaned
 
     def get_snapshot(self) -> dict[str, str]:
         with self._snapshot_lock:
+            try:
+                if self.snapshot_path.is_file():
+                    mtime = self.snapshot_path.stat().st_mtime
+                    if self._snapshot_mtime is None or mtime != self._snapshot_mtime:
+                        self.env_snapshot = self._load_snapshot()
+                elif self._snapshot_mtime is not None:
+                    self._snapshot_mtime = None
+                    self.env_snapshot = {}
+            except OSError:
+                pass
             return dict(self.env_snapshot)
 
     def info(self) -> dict[str, object]:

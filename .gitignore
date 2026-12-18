@@ -7,3 +7,6 @@ dist/
 build/
 .dd-bridge-mock/
 *.log
+!tests/fixtures/*.log
+web/node_modules/
+web/dist/

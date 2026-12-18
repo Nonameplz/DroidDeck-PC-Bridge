@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 from typing import Annotated, Optional
 import urllib.parse
+import webbrowser
 
 from rich.console import Console
 from rich.panel import Panel
@@ -25,8 +26,10 @@ from ddbg.adb import (
     pick_device,
     push_file,
 )
+from ddbg.analyzer import Diagnostic, analyze_logs
 from ddbg.client import AgentAPIError, AgentClient, AgentConnectionError
 from ddbg.config import DEFAULT_CONFIG_PATH, DdbgConfig
+from ddbg.presets import list_presets, resolve_preset_env
 from ddbg.sync import compute_sync_plan, scan_local_path
 
 app = typer.Typer(
@@ -123,6 +126,31 @@ def _render_log_line(stream: str, line: str) -> Text:
     else:
         body = Text(line)
     return prefix + body
+
+
+def _print_diagnostics(diagnostics: list[Diagnostic], *, include_info: bool = False) -> None:
+    visible = [d for d in diagnostics if include_info or d.severity != "info"]
+    if not visible:
+        return
+    lines: list[str] = []
+    for diag in visible:
+        badge = {
+            "error": "[bold red][ERROR][/bold red]",
+            "warning": "[bold yellow][WARN][/bold yellow]",
+            "info": "[bold cyan][INFO][/bold cyan]",
+        }[diag.severity]
+        lines.append(f"{badge} [bold]{diag.title}[/bold] — {diag.summary}")
+        for sug in diag.suggestions[:2]:
+            lines.append(f"  • {sug}")
+        if diag.evidence:
+            first = diag.evidence[0]
+            snippet = first.line if len(first.line) <= 110 else first.line[:107] + "..."
+            lines.append(f"  [dim]L{first.line_number}: {snippet}[/dim]")
+    info_hidden = len(diagnostics) - len(visible)
+    if info_hidden > 0:
+        lines.append(f"[dim](另有 {info_hidden} 条 INFO 级别提示，可通过 `ddbg analyze` 或 Web 控制台查看)[/dim]")
+    border = "red" if any(d.severity == "error" for d in visible) else "yellow"
+    console.print(Panel("\n".join(lines), title="Diagnostic Summary", border_style=border))
 
 
 def _find_default_agent_script() -> Path | None:
@@ -243,6 +271,13 @@ def doctor(
                 vk = env_map.get("DROIDDECK_DISPLAY_DRIVER") or env_map.get("VK_ICD_FILENAMES") or "-"
                 table.add_row("Display / Vulkan", "[green]INFO[/green]", f"DISPLAY={disp}  WAYLAND={wl}  GPU={vk}")
 
+            snap_loaded = bool(info.get("env_snapshot_loaded"))
+            snap_keys = int(info.get("env_snapshot_keys") or 0)
+            if snap_loaded:
+                table.add_row("Env snapshot", "[green]OK[/green]", f"loaded ({snap_keys} keys)")
+            else:
+                table.add_row("Env snapshot", "[dim]NONE[/dim]", "not captured (optional: run env_capture.sh %command% in Steam)")
+
             free_mb = info.get("workspace_free_mb")
             table.add_row(
                 "Workspace",
@@ -290,9 +325,11 @@ def deploy(
         if out:
             console.print(f"[dim]{out}[/dim]")
 
-        start_sh = src.parent / "start_agent.sh"
-        if start_sh.is_file():
-            push_file(adb_path, start_sh, f"{remote_dir_clean}/start_agent.sh", serial=dev.serial)
+        for helper_name in ("start_agent.sh", "env_capture.sh"):
+            helper_sh = src.parent / helper_name
+            if helper_sh.is_file():
+                push_file(adb_path, helper_sh, f"{remote_dir_clean}/{helper_name}", serial=dev.serial)
+                console.print(f"[green]Pushed[/green] {helper_sh} -> {remote_dir_clean}/{helper_name}")
 
         # Map /sdcard/... -> ~/Storage/... for DroidDeck's /storage/emulated/0:/root/Storage bind
         dd_path = remote_agent
@@ -377,12 +414,14 @@ def run(
     target: Annotated[str, typer.Argument(help="Target executable in '<app>/<rel_exe>' format, e.g. demo/demo.exe.")],
     proton: Annotated[Optional[str], typer.Option("--proton", "-p", help="Proton tool name (default: first detected).")] = None,
     prefix: Annotated[str, typer.Option("--prefix", help="Isolated Wine prefix name.")] = "default",
+    preset: Annotated[Optional[list[str]], typer.Option("--preset", help="Debug env preset name (repeatable; see `ddbg presets`).")] = None,
     env: Annotated[Optional[list[str]], typer.Option("--env", "-e", help="Environment override KEY=VALUE (repeatable).")] = None,
     arg: Annotated[Optional[list[str]], typer.Option("--arg", help="Argument forwarded to the .exe (repeatable).")] = None,
     mode: Annotated[str, typer.Option("--mode", help="Display mode: gui or headless.")] = "gui",
     verb: Annotated[str, typer.Option("--verb", help="Runner mode: wine (default, direct Proton Wine with exact exit code & foreground wait), runinprefix, run, or waitforexitandrun.")] = "wine",
     timeout: Annotated[Optional[float], typer.Option("--timeout", "-t", help="Auto-kill timeout in seconds.")] = None,
     save_log: Annotated[Optional[Path], typer.Option("--save-log", help="Save full remote run log to local file after exit.")] = None,
+    no_analyze: Annotated[bool, typer.Option("--no-analyze", help="Skip automatic diagnostic summary after run exits.")] = False,
     no_adb: Annotated[bool, typer.Option("--no-adb", help="Skip automatic adb forward.")] = False,
     url: Annotated[Optional[str], typer.Option("--url", help="Override agent URL.")] = None,
     token: Annotated[Optional[str], typer.Option("--token", help="Override Bearer token.")] = None,
@@ -393,13 +432,18 @@ def run(
         err_console.print("[red]Target must be '<app>/<exe_rel_path>', e.g. demo/demo.exe[/red]")
         raise typer.Exit(code=2)
     app_name, exe_rel = normalized.split("/", 1)
-    env_map = _parse_env_items(env or [])
+    try:
+        env_map = resolve_preset_env(preset or [], _parse_env_items(env or []))
+    except ValueError as exc:
+        err_console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=2)
 
     client, _cfg, _target_url = _build_client(url, token, no_adb=no_adb)
     run_id: str | None = None
     exit_code: int = 0
     status: str = "unknown"
     duration_ms: int = 0
+    captured_lines: list[str] = []
 
     try:
         with client:
@@ -424,6 +468,7 @@ def run(
                 for ev in client.stream_run(run_id):
                     if ev.event in ("stdout", "stderr", "proton_log"):
                         line = str(ev.data.get("line", ""))
+                        captured_lines.append(line)
                         console.print(_render_log_line(ev.event, line), soft_wrap=True)
                     elif ev.event == "system":
                         msg = str(ev.data.get("message", ""))
@@ -454,11 +499,90 @@ def run(
         console.print(
             f"[{style}]Run {run_id} finished: status={status} exit_code={exit_code} duration={duration_ms / 1000:.2f}s[/{style}]"
         )
+        if not no_analyze:
+            diags = analyze_logs(captured_lines, exit_code=exit_code, status=status)
+            _print_diagnostics(diags, include_info=False)
         if exit_code != 0:
             raise typer.Exit(code=exit_code if 0 < exit_code <= 255 else 1)
     except (AgentConnectionError, AgentAPIError) as exc:
         err_console.print(f"[red]Run failed:[/red] {exc}")
         raise typer.Exit(code=1)
+
+
+@app.command()
+def presets() -> None:
+    """List built-in Proton/Wine/DXVK debugging environment presets."""
+    table = Table(title="Debug Environment Presets")
+    table.add_column("Name", style="bold cyan")
+    table.add_column("Variables", style="green")
+    table.add_column("Description")
+    for p in list_presets():
+        env_str = ", ".join(f"{k}={v}" for k, v in p.env.items()) or "(none)"
+        table.add_row(p.name, env_str, p.description)
+    console.print(table)
+
+
+@app.command()
+def analyze(
+    target: Annotated[str, typer.Argument(help="Local log file path or remote run ID.")],
+    exit_code: Annotated[Optional[int], typer.Option("--exit-code", help="Optional exit code for local log analysis.")] = None,
+    no_adb: Annotated[bool, typer.Option("--no-adb")] = False,
+    url: Annotated[Optional[str], typer.Option("--url")] = None,
+    token: Annotated[Optional[str], typer.Option("--token")] = None,
+) -> None:
+    """Run the rule-based diagnostic analyzer on a local log file or remote run ID."""
+    path = Path(target)
+    run_status: str | None = None
+    resolved_exit = exit_code
+    if path.is_file():
+        text = path.read_text(encoding="utf-8", errors="replace")
+    else:
+        client, _cfg, _target_url = _build_client(url, token, no_adb=no_adb)
+        try:
+            with client:
+                meta = client.get_run(target)
+                text = client.get_run_log(target)
+            run_status = str(meta.get("status") or "")
+            if resolved_exit is None and meta.get("exit_code") is not None:
+                resolved_exit = int(meta["exit_code"])  # type: ignore[arg-type]
+        except (AgentConnectionError, AgentAPIError) as exc:
+            err_console.print(f"[red]Analyze failed:[/red] {exc}")
+            raise typer.Exit(code=1)
+
+    diags = analyze_logs(text.splitlines(), exit_code=resolved_exit, status=run_status)
+    if not diags:
+        console.print("[green]No known issues detected in log.[/green]")
+        return
+    _print_diagnostics(diags, include_info=True)
+
+
+@app.command()
+def ui(
+    host: Annotated[str, typer.Option("--host", help="Local bind host.")] = "127.0.0.1",
+    port: Annotated[int, typer.Option("--port", "-p", help="Local bind port.")] = 8088,
+    open_browser: Annotated[bool, typer.Option("--open", help="Open Web console in default browser.")] = False,
+    no_adb: Annotated[bool, typer.Option("--no-adb", help="Disable local ADB checks/forwarding.")] = False,
+    url: Annotated[Optional[str], typer.Option("--url", help="Override upstream device agent URL.")] = None,
+    token: Annotated[Optional[str], typer.Option("--token", help="Override upstream Bearer token.")] = None,
+) -> None:
+    """Start the local Web debugging console (FastAPI bridge + embedded UI)."""
+    import threading
+    import uvicorn
+
+    from ddbg.server import create_app
+
+    fastapi_app = create_app(agent_url=url, token=token, no_adb=no_adb)
+    ui_url = f"http://{host}:{port}"
+    console.print(
+        Panel(
+            f"[bold cyan]{ui_url}[/bold cyan]\n[dim]Press Ctrl+C to stop.[/dim]",
+            title="DroidDeck-PC-Bridge Web Console",
+            border_style="cyan",
+        )
+    )
+    if open_browser:
+        threading.Timer(0.8, lambda: webbrowser.open(ui_url)).start()
+    uvicorn.run(fastapi_app, host=host, port=port, log_level="warning")
 
 
 @app.command()

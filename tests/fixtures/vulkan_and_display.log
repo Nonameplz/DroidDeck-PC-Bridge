@@ -1,0 +1,7 @@
+[proton] Effective WINEDEBUG: +timestamp,+pid,+tid,+seh,+unwind,+threadname,+debugstr,+loaddll,+mscoree
+getAndExecuteCommand(fd=4) returned unexpected error -13, aborting
+0024:err:vulkan:wine_vk_init Failed to initialize Vulkan
+err:   DXVK: No adapters found. Make sure that your GPU driver supports Vulkan.
+0024:err:vulkan:vkCreateInstance failed with VK_ERROR_INCOMPATIBLE_DRIVER
+0024:err:winediag:nodrv_CreateWindow Application tried to create a window, but no driver could be loaded.
+0024:err:winediag:nodrv_CreateWindow The explorer process failed to start.

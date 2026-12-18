@@ -1,0 +1,4 @@
+0024:err:module:import_dll Library VCRUNTIME140_1.dll (which is needed by L"Z:\\root\\app\\game.exe") not found
+0024:err:module:import_dll Library MSVCP140.dll (which is needed by L"Z:\\root\\app\\game.exe") not found
+0024:err:module:import_dll Library d3dcompiler_47.dll (which is needed by L"Z:\\root\\app\\game.exe") not found
+0024:err:module:LdrInitializeThunk Importing dlls for L"Z:\\root\\app\\game.exe" failed, status c0000135
