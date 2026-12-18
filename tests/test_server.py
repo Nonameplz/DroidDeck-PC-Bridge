@@ -96,6 +96,20 @@ def test_local_bridge_endpoints_and_proxy(tmp_path: Path) -> None:
                 body = b"".join(stream.iter_bytes()).decode("utf-8")
             assert "event: exit" in body
             assert json.dumps("exited") in body or '"status": "exited"' in body
+
+            # /local/connect runtime switch (without overwriting ~/.ddbg/config.json)
+            conn_resp = client.post(
+                "/local/connect",
+                json={"agent_url": agent_url, "token": "tok-ui", "no_adb": True, "save": False},
+            )
+            assert conn_resp.status_code == 200
+            assert conn_resp.json()["ok"] is True
+
+            # Remote WebSocket rejects cleanly when --no-adb
+            with client.websocket_connect("/local/remote/ws") as ws:
+                msg = ws.receive_json()
+                assert msg["type"] == "error"
+                assert "ADB is disabled" in msg["message"]
     finally:
         agent_server.shutdown()
         agent_server.server_close()

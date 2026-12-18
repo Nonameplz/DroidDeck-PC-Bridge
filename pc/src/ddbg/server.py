@@ -17,7 +17,7 @@ from typing import AsyncIterator
 import urllib.parse
 import zipfile
 
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 import httpx
@@ -27,8 +27,11 @@ from ddbg import __version__
 from ddbg.adb import (
     LOGCAT_PRESETS,
     AdbError,
+    AdbInputSession,
+    adb_connect,
     ensure_forward,
     find_adb,
+    get_screen_size,
     list_devices,
     pick_device,
     screencap,
@@ -36,7 +39,8 @@ from ddbg.adb import (
 from ddbg.analyzer import analyze_text
 from ddbg.config import DdbgConfig
 from ddbg.presets import list_presets
-from ddbg.scrcpy import ScrcpyManager
+from ddbg.remote import StreamMeta, stream_screencap_snapshots, stream_scrcpy_h264
+from ddbg.scrcpy import ScrcpyManager, find_scrcpy_server
 
 DEFAULT_STATIC_DIR = Path(__file__).resolve().parent / "static"
 _APP_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -50,6 +54,32 @@ class AnalyzeRequest(BaseModel):
 
 class ScrcpyStartRequest(BaseModel):
     serial: str | None = None
+
+
+class ConnectRequest(BaseModel):
+    agent_url: str
+    token: str | None = None
+    adb_address: str | None = None
+    no_adb: bool = False
+    save: bool = True
+
+
+_WS_KEY_SHORTCUTS: dict[str, str] = {
+    "back": "KEYCODE_BACK",
+    "home": "KEYCODE_HOME",
+    "recents": "KEYCODE_APP_SWITCH",
+    "enter": "KEYCODE_ENTER",
+    "esc": "KEYCODE_ESCAPE",
+    "escape": "KEYCODE_ESCAPE",
+    "tab": "KEYCODE_TAB",
+    "backspace": "KEYCODE_DEL",
+    "space": "KEYCODE_SPACE",
+    "up": "KEYCODE_DPAD_UP",
+    "down": "KEYCODE_DPAD_DOWN",
+    "left": "KEYCODE_DPAD_LEFT",
+    "right": "KEYCODE_DPAD_RIGHT",
+    "power": "KEYCODE_POWER",
+}
 
 
 def _is_loopback_url(url: str) -> bool:
@@ -92,26 +122,41 @@ def create_app(
     cfg: DdbgConfig | None = None,
 ) -> FastAPI:
     active_cfg = cfg or DdbgConfig.load()
-    target_url = (agent_url or active_cfg.agent_url).rstrip("/")
-    target_token = token if token is not None else active_cfg.token
+    conn_state: dict[str, object] = {
+        "agent_url": (agent_url or active_cfg.agent_url).rstrip("/"),
+        "token": token if token is not None else active_cfg.token,
+        "no_adb": no_adb,
+        "serial": active_cfg.serial,
+    }
     resolved_static = (static_dir or DEFAULT_STATIC_DIR).resolve()
     scrcpy_mgr = ScrcpyManager(active_cfg.scrcpy_path)
 
-    base_headers: dict[str, str] = {}
-    if target_token:
-        base_headers["Authorization"] = f"Bearer {target_token}"
+    def _current_url() -> str:
+        return str(conn_state["agent_url"])
+
+    def _current_no_adb() -> bool:
+        return bool(conn_state["no_adb"])
+
+    def _current_serial() -> str | None:
+        val = conn_state.get("serial")
+        return str(val) if val else None
+
+    def _auth_headers() -> dict[str, str]:
+        tok = conn_state.get("token")
+        return {"Authorization": f"Bearer {tok}"} if tok else {}
 
     def _try_ensure_forward() -> str | None:
-        if no_adb or not _is_loopback_url(target_url):
+        url_now = _current_url()
+        if _current_no_adb() or not _is_loopback_url(url_now):
             return None
         adb_path = find_adb(active_cfg.adb_path)
         if not adb_path:
             return None
         try:
-            dev = pick_device(adb_path, active_cfg.serial)
+            dev = pick_device(adb_path, _current_serial())
             ensure_forward(
                 adb_path,
-                local_port=_extract_port(target_url, active_cfg.local_port),
+                local_port=_extract_port(url_now, active_cfg.local_port),
                 remote_port=active_cfg.remote_port,
                 serial=dev.serial,
             )
@@ -131,7 +176,10 @@ def create_app(
 
     @api.get("/local/status")
     async def local_status() -> dict[str, object]:
-        adb_path = None if no_adb else find_adb(active_cfg.adb_path)
+        url_now = _current_url()
+        no_adb_now = _current_no_adb()
+        serial_now = _current_serial()
+        adb_path = None if no_adb_now else find_adb(active_cfg.adb_path)
         devices_info: list[dict[str, object]] = []
         active_device: dict[str, object] | None = None
         adb_error: str | None = None
@@ -151,18 +199,18 @@ def create_app(
                     devices_info.append(item)
                 ready = [d for d in devices if d.state == "device"]
                 if ready:
-                    picked = next((d for d in ready if d.serial == active_cfg.serial), ready[0])
+                    picked = next((d for d in ready if d.serial == serial_now), ready[0])
                     active_device = {
                         "serial": picked.serial,
                         "state": picked.state,
                         "model": picked.model,
                         "device": picked.device,
                     }
-                    if _is_loopback_url(target_url):
+                    if _is_loopback_url(url_now):
                         await asyncio.to_thread(
                             ensure_forward,
                             adb_path,
-                            _extract_port(target_url, active_cfg.local_port),
+                            _extract_port(url_now, active_cfg.local_port),
                             active_cfg.remote_port,
                             picked.serial,
                         )
@@ -170,21 +218,74 @@ def create_app(
             except AdbError as exc:
                 adb_error = str(exc)
 
+        server_jar, server_ver = await asyncio.to_thread(find_scrcpy_server, active_cfg.scrcpy_path)
+        scrcpy_st = scrcpy_mgr.status()
+        scrcpy_st["server_available"] = server_jar is not None
+        scrcpy_st["version"] = server_ver
+
         return {
             "version": __version__,
-            "agent_url": target_url,
-            "connection_mode": "usb" if (not no_adb and _is_loopback_url(target_url)) else "lan",
+            "agent_url": url_now,
+            "has_token": bool(conn_state.get("token")),
+            "no_adb": no_adb_now,
+            "serial": serial_now,
+            "connection_mode": "usb" if (not no_adb_now and _is_loopback_url(url_now)) else "lan",
             "adb_found": adb_path is not None,
             "adb_error": adb_error,
             "forward_active": forward_active,
             "device": active_device,
             "devices": devices_info,
-            "scrcpy": scrcpy_mgr.status(),
+            "scrcpy": scrcpy_st,
             "presets": [p.to_dict() for p in list_presets()],
             "logcat_presets": {
                 k: {"label": v["label"], "description": v["description"]}
                 for k, v in LOGCAT_PRESETS.items()
             },
+        }
+
+    @api.post("/local/connect")
+    async def local_connect(body: ConnectRequest) -> dict[str, object]:
+        raw_url = body.agent_url.strip().rstrip("/")
+        if not raw_url:
+            raise HTTPException(status_code=400, detail="agent_url is required")
+        if "://" not in raw_url:
+            raw_url = f"http://{raw_url}"
+            if ":" not in urllib.parse.urlsplit(raw_url).netloc:
+                raw_url = f"{raw_url}:18080"
+
+        adb_msg: str | None = None
+        new_serial: str | None = None
+        if body.adb_address and body.adb_address.strip() and not body.no_adb:
+            adb_path = find_adb(active_cfg.adb_path)
+            if not adb_path:
+                raise HTTPException(status_code=404, detail="ADB binary not found on PC")
+            addr = body.adb_address.strip()
+            if ":" not in addr:
+                addr = f"{addr}:5555"
+            try:
+                adb_msg = await asyncio.to_thread(adb_connect, adb_path, addr)
+                new_serial = addr
+            except AdbError as exc:
+                raise HTTPException(status_code=502, detail=f"adb connect failed: {exc}") from exc
+
+        conn_state["agent_url"] = raw_url
+        conn_state["token"] = body.token.strip() if body.token and body.token.strip() else None
+        conn_state["no_adb"] = body.no_adb
+        conn_state["serial"] = new_serial
+
+        if body.save:
+            active_cfg.agent_url = raw_url
+            active_cfg.token = conn_state["token"]  # type: ignore[assignment]
+            active_cfg.serial = new_serial
+            active_cfg.save()
+
+        await asyncio.to_thread(_try_ensure_forward)
+        return {
+            "ok": True,
+            "agent_url": raw_url,
+            "has_token": bool(conn_state["token"]),
+            "serial": new_serial,
+            "adb_message": adb_msg,
         }
 
     @api.get("/local/presets")
@@ -198,8 +299,8 @@ def create_app(
 
     @api.post("/local/scrcpy/start")
     async def local_scrcpy_start(body: ScrcpyStartRequest | None = None) -> dict[str, object]:
-        serial = body.serial if body and body.serial else active_cfg.serial
-        if not serial and not no_adb:
+        serial = body.serial if body and body.serial else _current_serial()
+        if not serial and not _current_no_adb():
             adb_path = find_adb(active_cfg.adb_path)
             if adb_path:
                 try:
@@ -219,13 +320,13 @@ def create_app(
 
     @api.post("/local/screencap")
     async def local_screencap() -> Response:
-        if no_adb:
+        if _current_no_adb():
             raise HTTPException(status_code=400, detail="ADB is disabled (--no-adb)")
         adb_path = find_adb(active_cfg.adb_path)
         if not adb_path:
             raise HTTPException(status_code=404, detail="ADB executable not found")
         try:
-            dev = await asyncio.to_thread(pick_device, adb_path, active_cfg.serial)
+            dev = await asyncio.to_thread(pick_device, adb_path, _current_serial())
             png = await asyncio.to_thread(screencap, adb_path, dev.serial)
             return Response(
                 content=png,
@@ -242,13 +343,13 @@ def create_app(
         query: str = "",
         tail: int = 80,
     ) -> StreamingResponse:
-        if no_adb:
+        if _current_no_adb():
             raise HTTPException(status_code=400, detail="ADB is disabled (--no-adb)")
         adb_path = find_adb(active_cfg.adb_path)
         if not adb_path:
             raise HTTPException(status_code=404, detail="ADB executable not found")
         try:
-            dev = await asyncio.to_thread(pick_device, adb_path, active_cfg.serial)
+            dev = await asyncio.to_thread(pick_device, adb_path, _current_serial())
         except AdbError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
@@ -364,8 +465,8 @@ def create_app(
 
         try:
             async with httpx.AsyncClient(
-                base_url=target_url,
-                headers=base_headers,
+                base_url=_current_url(),
+                headers=_auth_headers(),
                 timeout=httpx.Timeout(300.0, connect=5.0),
                 trust_env=False,
             ) as client:
@@ -404,8 +505,146 @@ def create_app(
             "file_count": len(entries),
         }
 
+    @api.websocket("/local/remote/ws")
+    async def local_remote_ws(
+        websocket: WebSocket,
+        mode: str = "auto",
+        max_size: int = 1280,
+        max_fps: int = 30,
+        bit_rate: int = 4_000_000,
+        snap_fps: float = 3.0,
+    ) -> None:
+        await websocket.accept()
+        if _current_no_adb():
+            await websocket.send_json({"type": "error", "message": "ADB is disabled (--no-adb)."})
+            await websocket.close(code=1008)
+            return
+
+        adb_path = find_adb(active_cfg.adb_path)
+        if not adb_path:
+            await websocket.send_json({"type": "error", "message": "ADB binary not found on PC."})
+            await websocket.close(code=1011)
+            return
+
+        try:
+            dev = await asyncio.to_thread(pick_device, adb_path, _current_serial())
+        except AdbError as exc:
+            await websocket.send_json({"type": "error", "message": str(exc)})
+            await websocket.close(code=1011)
+            return
+
+        serial = dev.serial
+        input_session = AdbInputSession(adb_path, serial=serial)
+        phys_size: list[int] = [0, 0]
+        video_size: list[int] = [0, 0]
+        try:
+            pw, ph = await asyncio.to_thread(get_screen_size, adb_path, serial)
+            phys_size[0], phys_size[1] = pw, ph
+        except AdbError:
+            pass
+
+        def _oriented_phys() -> tuple[int, int]:
+            pw, ph = phys_size[0], phys_size[1]
+            vw, vh = video_size[0], video_size[1]
+            if pw <= 0 or ph <= 0:
+                return (vw, vh)
+            if vw > 0 and vh > 0 and ((vw > vh and pw < ph) or (vw < vh and pw > ph)):
+                return (ph, pw)
+            return (pw, ph)
+
+        def _norm_to_px(nx: float, ny: float) -> tuple[int, int]:
+            w, h = _oriented_phys()
+            if w <= 0 or h <= 0:
+                return (int(round(nx)), int(round(ny)))
+            px = max(0, min(w - 1, int(round(nx * w))))
+            py = max(0, min(h - 1, int(round(ny * h))))
+            return (px, py)
+
+        async def _recv_controls() -> None:
+            while True:
+                msg = await websocket.receive_json()
+                if not isinstance(msg, dict):
+                    continue
+                kind = str(msg.get("type") or "").lower()
+                try:
+                    if kind == "tap":
+                        px, py = _norm_to_px(float(msg["x"]), float(msg["y"]))
+                        await asyncio.to_thread(input_session.tap, px, py)
+                    elif kind == "swipe":
+                        px1, py1 = _norm_to_px(float(msg["x1"]), float(msg["y1"]))
+                        px2, py2 = _norm_to_px(float(msg["x2"]), float(msg["y2"]))
+                        dur = int(msg.get("duration_ms") or 180)
+                        await asyncio.to_thread(input_session.swipe, px1, py1, px2, py2, dur)
+                    elif kind == "text":
+                        await asyncio.to_thread(input_session.text, str(msg.get("text") or ""))
+                    elif kind == "key":
+                        raw_key = str(msg.get("keycode") or "").strip()
+                        kc = _WS_KEY_SHORTCUTS.get(raw_key.lower(), raw_key)
+                        if kc:
+                            await asyncio.to_thread(input_session.keyevent, kc)
+                except (ValueError, KeyError, AdbError) as exc:
+                    await websocket.send_json({"type": "warn", "message": str(exc)})
+
+        async def _send_video() -> None:
+            req_mode = mode.lower()
+            fallback_note: str | None = None
+            if req_mode in ("auto", "h264"):
+                try:
+                    async for item in stream_scrcpy_h264(
+                        adb_path,
+                        serial,
+                        scrcpy_path=active_cfg.scrcpy_path,
+                        max_size=max_size,
+                        max_fps=max_fps,
+                        bit_rate=bit_rate,
+                    ):
+                        if isinstance(item, StreamMeta):
+                            video_size[0], video_size[1] = item.width, item.height
+                            await websocket.send_json(item.to_dict())
+                        else:
+                            await websocket.send_bytes(item)
+                    return
+                except Exception as exc:
+                    if req_mode == "h264":
+                        await websocket.send_json({"type": "error", "message": f"scrcpy H.264 failed: {exc}"})
+                        return
+                    fallback_note = f"H.264 不可用，已自动降级为快照流：{exc}"
+
+            async for item in stream_screencap_snapshots(adb_path, serial, fps=snap_fps, note=fallback_note):
+                if isinstance(item, StreamMeta):
+                    video_size[0], video_size[1] = item.width, item.height
+                    await websocket.send_json(item.to_dict())
+                else:
+                    await websocket.send_bytes(item)
+
+        send_task = asyncio.create_task(_send_video())
+        recv_task = asyncio.create_task(_recv_controls())
+        try:
+            done, pending = await asyncio.wait(
+                {send_task, recv_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for t in pending:
+                t.cancel()
+            for t in done:
+                exc = t.exception()
+                if exc and not isinstance(exc, (WebSocketDisconnect, asyncio.CancelledError)):
+                    try:
+                        await websocket.send_json({"type": "error", "message": str(exc)})
+                    except Exception:
+                        pass
+        finally:
+            send_task.cancel()
+            recv_task.cancel()
+            input_session.close()
+            try:
+                await websocket.close()
+            except Exception:
+                pass
+
     @api.api_route("/api/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
     async def proxy_agent_api(path: str, request: Request) -> Response:
+        url_now = _current_url()
         upstream_path = f"/api/{path}"
         if request.url.query:
             upstream_path = f"{upstream_path}?{request.url.query}"
@@ -414,14 +653,14 @@ def create_app(
 
         is_sse = request.method == "GET" and path.rstrip("/").endswith("/stream")
         if is_sse:
-            fwd_headers = dict(base_headers)
+            fwd_headers = _auth_headers()
             last_event_id = request.headers.get("Last-Event-ID")
             if last_event_id:
                 fwd_headers["Last-Event-ID"] = last_event_id
 
             async def _stream_proxy() -> AsyncIterator[bytes]:
                 async with httpx.AsyncClient(
-                    base_url=target_url,
+                    base_url=url_now,
                     headers=fwd_headers,
                     timeout=httpx.Timeout(connect=5.0, read=None, write=15.0, pool=15.0),
                     trust_env=False,
@@ -446,7 +685,7 @@ def create_app(
             )
 
         body = await request.body()
-        fwd_headers = dict(base_headers)
+        fwd_headers = _auth_headers()
         for hdr in ("content-type", "x-file-sha256"):
             val = request.headers.get(hdr)
             if val:
@@ -454,7 +693,7 @@ def create_app(
 
         try:
             async with httpx.AsyncClient(
-                base_url=target_url,
+                base_url=url_now,
                 headers=fwd_headers,
                 timeout=httpx.Timeout(120.0, connect=5.0),
                 trust_env=False,
@@ -463,7 +702,7 @@ def create_app(
         except httpx.HTTPError as exc:
             return JSONResponse(
                 status_code=502,
-                content={"error": "agent_unreachable", "message": f"Cannot reach agent at {target_url}: {exc}"},
+                content={"error": "agent_unreachable", "message": f"Cannot reach agent at {url_now}: {exc}"},
             )
 
         resp_headers = {}

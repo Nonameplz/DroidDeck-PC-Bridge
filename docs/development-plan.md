@@ -92,7 +92,8 @@ DroidDeck-PC-Bridge/
 flowchart LR
     P0["Phase 0: 环境基线与自检 (0.5天)"] --> P1["Phase 1: MVP 闭环 Agent + CLI (1-1.5天)"]
     P1 --> P2["Phase 2: Web 控制台 + 智能诊断 (2-2.5天)"]
-    P2 --> P3["Phase 3: 批量回归 + Decky 插件 (2-3天)"]
+    P2 --> P25["Phase 2.5: 局域网远控 + MCP 联调 (1-1.5天)"]
+    P25 --> P3["Phase 3: 批量回归 + Decky 插件 (2-3天)"]
 ```
 
 ### Phase 0：环境准备与真机基线确认（预计 0.5 天）
@@ -180,6 +181,27 @@ flowchart LR
   - 已实现顶部状态栏（USB/LAN 指示、Proton 列表、环境快照状态、磁盘余量、一键 `scrcpy` 投屏与真机截屏预览弹窗）、左侧推包与运行配置区（拖拽/选择 `.exe`/文件夹/`.zip`、应用与 `.exe` 选择、Proton/verb/mode、Prefix 新建/重置/删除、预设勾选、自定义环境变量 KV、运行/强杀与最近任务列表）、右侧三功能工作台（虚拟滚动实时日志 + 筛选/正则/导出、智能归因卡片 + 点击跳转高亮、`adb logcat` 预设过滤联动面板）。
 
 **阶段交付标准**：执行 `ddbg ui` 打开浏览器即可完成推包、调参、实时看日志、看自动归因、一键开 `scrcpy` 交互与 `logcat` 联合排错。
+
+---
+
+### Phase 2.5：局域网 Web 远程操控 + MCP AI Agent 联调（预计 1 ~ 1.5 天）
+
+目标：聚焦局域网 / USB 联调场景，在浏览器内嵌低延迟真机画面与鼠键操控（Parsec/ToDesk 风格，无需公网中继），并通过标准 **MCP (Model Context Protocol)** 让 AI Agent 直接接入协同调试。
+
+- [x] **2.5.1 局域网一键连接与持久化 ADB 输入 (`adb.py` + `cli.py` + `server.py`)**
+  - `ddbg connect <host_or_url> [--token] [--adb-port] [--save]`：支持一键执行 `adb connect`、校验 Agent 连通与 Bearer Token 并持久化到 `~/.ddbg/config.json`，供 CLI / Web UI / MCP 共享。
+  - 封装 `adb_connect` / `adb_disconnect` / `get_screen_size` 与低延迟持久化 `adb shell` 输入通道（`AdbInputSession`：支持 `tap` / `swipe` / `text` / `keyevent`，支持归一化坐标 `0~1` 与像素坐标，兼容 USB 与局域网无线 ADB）。
+  - Web UI 顶部新增连接切换弹窗（`POST /local/connect`），无需重启服务即可在 USB（`127.0.0.1:18080`）与局域网 Agent（`http://<ip>:18080` + Token + 可选无线 ADB）间切换。
+- [x] **2.5.2 MCP Server — AI Agent 联调接入 (`mcp_server.py` + `ddbg mcp`)**
+  - 基于官方 `mcp` Python SDK（`MCPServer` 2.x，兼容 v1 `FastMCP`，`stdio` 传输），提供 `ddbg mcp [--read-only] [--no-input] [--no-adb] [--url] [--token]`。
+  - 暴露完整“手、眼、耳”工具集：`ddbg_status`、`ddbg_presets`、`ddbg_list_apps`、`ddbg_push`、`ddbg_run`（支持 `wait=True` 自动汇总退出码/日志尾部/归因结果，或 `wait=False` 异步返回 `run_id` 供 GUI 截屏交互）、`ddbg_kill`、`ddbg_list_runs`、`ddbg_get_logs`、`ddbg_analyze`、`ddbg_logcat`、`ddbg_screenshot`（返回原生 MCP PNG 图像）、`ddbg_input`（点击/滑动/输入/按键）、`ddbg_prefix_manage`。
+  - 补充 `docs/mcp-setup.md`（含 Antigravity / Claude Code / Cursor 接入配置示例与安全开关说明）与 `tests/test_mcp.py`。
+- [x] **2.5.3 局域网 Web 内嵌远程操控 (`remote.py` + `RemoteScreenPanel.tsx`)**
+  - 后端 `pc/src/ddbg/remote.py`：复用本机 `scrcpy-server`（自动探测路径与版本），通过 `adb push` + `adb forward` 启动 Android `MediaCodec` H.264 硬件编码视频流（`send_codec_meta=true send_frame_meta=true`，无音频/低延迟），经 `WS /local/remote/ws` 将配置帧与关键/普通帧二元推送给浏览器，并接收 JSON 控制指令转发给持久化输入通道。
+  - 兼容兜底：自动支持 `screencap` 快照帧流模式（当 `scrcpy-server` 不可用或局域网非 HTTPS 浏览器不支持 WebCodecs 时一键/自动降级，保证任何浏览器都能画面预览与点击操控）。
+  - 前端 `RemoteScreenPanel.tsx`：基于浏览器 **WebCodecs `VideoDecoder` + `<canvas>`**（含自动降级 `<img>` 模式）渲染实时画面，支持鼠标点击、拖拽滑动、键盘输入与常用导航键（返回/主页/多任务/Esc/Enter），支持画质/帧率档位切换与**分屏模式**（左侧/上方远控画面 + 右侧实时日志/归因/logcat 同屏联动）。
+
+**阶段交付标准**：局域网内打开 `ddbg ui` 即可在浏览器同屏远程操控真机并查看日志；外部 AI Agent 接入 `ddbg mcp` 后可自主完成状态巡检、推包、运行、截屏、输入交互与日志归因，与人类共享同一套运行状态。
 
 ---
 

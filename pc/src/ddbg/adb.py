@@ -5,8 +5,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import re
+import shlex
 import shutil
 import subprocess
+import threading
 
 
 class AdbError(RuntimeError):
@@ -286,3 +289,147 @@ def screencap(adb_path: str, serial: str | None = None, timeout: float = 15.0) -
     if not data.startswith(b"\x89PNG\r\n\x1a\n"):
         raise AdbError("adb screencap did not return valid PNG data")
     return data
+
+
+def remove_forward(adb_path: str, local_port: int, serial: str | None = None) -> None:
+    _run_adb(adb_path, ["forward", "--remove", f"tcp:{local_port}"], serial=serial)
+
+
+def adb_connect(adb_path: str, address: str, timeout: float = 10.0) -> str:
+    """Connect ADB over TCP/IP (LAN wireless ADB)."""
+    target = address.strip()
+    if not target:
+        raise AdbError("Empty ADB connect address")
+    if ":" not in target:
+        target = f"{target}:5555"
+    proc = _run_adb(adb_path, ["connect", target], timeout=timeout)
+    out = (proc.stdout + "\n" + proc.stderr).strip()
+    lowered = out.lower()
+    if proc.returncode != 0 or ("unable to connect" in lowered) or ("cannot connect" in lowered) or ("failed to connect" in lowered):
+        raise AdbError(out or f"adb connect {target} failed")
+    return out
+
+
+def adb_disconnect(adb_path: str, address: str | None = None) -> str:
+    args = ["disconnect", address.strip()] if address and address.strip() else ["disconnect"]
+    proc = _run_adb(adb_path, args)
+    return (proc.stdout + "\n" + proc.stderr).strip()
+
+
+_RE_WM_SIZE = re.compile(r"(Override|Physical)\s+size:\s*(\d+)\s*x\s*(\d+)", re.IGNORECASE)
+_RE_KEYCODE = re.compile(r"^[A-Za-z0-9_]+$")
+
+
+def get_screen_size(adb_path: str, serial: str | None = None) -> tuple[int, int]:
+    """Return Android display (width, height) in pixels from `wm size`."""
+    proc = _run_adb(adb_path, ["shell", "wm", "size"], serial=serial, timeout=5.0)
+    if proc.returncode != 0:
+        raise AdbError(proc.stderr.strip() or "Failed to query screen size via wm size")
+    physical: tuple[int, int] | None = None
+    override: tuple[int, int] | None = None
+    for m in _RE_WM_SIZE.finditer(proc.stdout):
+        kind = m.group(1).lower()
+        pair = (int(m.group(2)), int(m.group(3)))
+        if kind == "override":
+            override = pair
+        else:
+            physical = pair
+    if override:
+        return override
+    if physical:
+        return physical
+    raise AdbError(f"Could not parse wm size output: {proc.stdout.strip()!r}")
+
+
+def format_adb_input_text(content: str) -> str:
+    """Format ASCII text safely for `adb shell input text`."""
+    cleaned = "".join(ch for ch in content if 32 <= ord(ch) < 127)
+    if not cleaned:
+        return ""
+    encoded = cleaned.replace(" ", "%s")
+    return shlex.quote(encoded)
+
+
+class AdbInputSession:
+    """Persistent `adb shell` stdin session for low-latency touch/key injection."""
+
+    def __init__(self, adb_path: str, serial: str | None = None) -> None:
+        self.adb_path = adb_path
+        self.serial = serial
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen[bytes] | None = None
+
+    def _ensure_shell(self) -> subprocess.Popen[bytes]:
+        if self._proc is not None and self._proc.poll() is None and self._proc.stdin is not None:
+            return self._proc
+        cmd = [self.adb_path]
+        if self.serial:
+            cmd.extend(["-s", self.serial])
+        cmd.append("shell")
+        kwargs: dict[str, object] = {
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        self._proc = subprocess.Popen(cmd, **kwargs)
+        return self._proc
+
+    def send_command(self, shell_cmd: str) -> None:
+        payload = (shell_cmd.strip() + "\n").encode("utf-8")
+        with self._lock:
+            for attempt in range(2):
+                proc = self._ensure_shell()
+                assert proc.stdin is not None
+                try:
+                    proc.stdin.write(payload)
+                    proc.stdin.flush()
+                    return
+                except OSError:
+                    self._close_unlocked()
+                    if attempt == 1:
+                        raise AdbError("Failed to write input command to persistent adb shell")
+
+    def tap(self, x: int, y: int) -> None:
+        self.send_command(f"input tap {int(x)} {int(y)}")
+
+    def swipe(self, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 180) -> None:
+        dur = max(10, min(int(duration_ms), 5000))
+        self.send_command(f"input swipe {int(x1)} {int(y1)} {int(x2)} {int(y2)} {dur}")
+
+    def keyevent(self, keycode: str | int) -> None:
+        token = str(keycode).strip()
+        if not token or not _RE_KEYCODE.match(token):
+            raise ValueError(f"Invalid Android keycode: {keycode!r}")
+        self.send_command(f"input keyevent {token}")
+
+    def text(self, content: str) -> None:
+        quoted = format_adb_input_text(content)
+        if not quoted:
+            return
+        self.send_command(f"input text {quoted}")
+
+    def _close_unlocked(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is None:
+            return
+        try:
+            if proc.stdin:
+                proc.stdin.close()
+        except OSError:
+            pass
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+    def close(self) -> None:
+        with self._lock:
+            self._close_unlocked()

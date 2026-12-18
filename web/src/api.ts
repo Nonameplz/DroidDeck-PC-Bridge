@@ -29,6 +29,26 @@ export function fetchLocalStatus(): Promise<LocalStatus> {
   return jsonFetch<LocalStatus>("/local/status");
 }
 
+export function connectEndpoint(payload: {
+  agent_url: string;
+  token?: string | null;
+  adb_address?: string | null;
+  no_adb?: boolean;
+  save?: boolean;
+}): Promise<{
+  ok: boolean;
+  agent_url: string;
+  has_token: boolean;
+  serial: string | null;
+  adb_message: string | null;
+}> {
+  return jsonFetch("/local/connect", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
 export function fetchAgentInfo(): Promise<AgentInfo> {
   return jsonFetch<AgentInfo>("/api/info");
 }

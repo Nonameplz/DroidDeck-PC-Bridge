@@ -1,0 +1,478 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+
+const FRAME_H264_DELTA = 0x00;
+const FRAME_H264_CONFIG = 0x01;
+const FRAME_H264_KEY = 0x02;
+const FRAME_PNG_SNAPSHOT = 0x10;
+
+type QualityPreset = "fast" | "balanced" | "sharp" | "snapshot";
+
+const QUALITY_CONFIG: Record<
+  QualityPreset,
+  { label: string; mode: "auto" | "snapshot"; maxSize: number; maxFps: number; bitRate: number; snapFps: number }
+> = {
+  fast: { label: "流畅 960p/30", mode: "auto", maxSize: 960, maxFps: 30, bitRate: 2_500_000, snapFps: 4 },
+  balanced: { label: "均衡 1280p/30", mode: "auto", maxSize: 1280, maxFps: 30, bitRate: 4_000_000, snapFps: 3 },
+  sharp: { label: "高清 1600p/60", mode: "auto", maxSize: 1600, maxFps: 60, bitRate: 8_000_000, snapFps: 3 },
+  snapshot: { label: "兼容快照流", mode: "snapshot", maxSize: 1280, maxFps: 10, bitRate: 1_000_000, snapFps: 3 },
+};
+
+const SPECIAL_KEY_MAP: Record<string, string> = {
+  Enter: "enter",
+  Backspace: "backspace",
+  Escape: "esc",
+  Tab: "tab",
+  ArrowUp: "up",
+  ArrowDown: "down",
+  ArrowLeft: "left",
+  ArrowRight: "right",
+};
+
+function hasWebCodecs(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    typeof (window as unknown as { VideoDecoder?: unknown }).VideoDecoder === "function" &&
+    typeof (window as unknown as { EncodedVideoChunk?: unknown }).EncodedVideoChunk === "function"
+  );
+}
+
+function extractAvcCodec(annexB: Uint8Array): string {
+  const hex = (b: number) => b.toString(16).padStart(2, "0").toUpperCase();
+  for (let i = 0; i < annexB.length - 5; i++) {
+    let startLen = 0;
+    if (annexB[i] === 0 && annexB[i + 1] === 0 && annexB[i + 2] === 1) {
+      startLen = 3;
+    } else if (
+      annexB[i] === 0 &&
+      annexB[i + 1] === 0 &&
+      annexB[i + 2] === 0 &&
+      annexB[i + 3] === 1
+    ) {
+      startLen = 4;
+    }
+    if (startLen > 0) {
+      const nalIdx = i + startLen;
+      const nalType = annexB[nalIdx] & 0x1f;
+      if (nalType === 7 && nalIdx + 3 < annexB.length) {
+        return `avc1.${hex(annexB[nalIdx + 1])}${hex(annexB[nalIdx + 2])}${hex(annexB[nalIdx + 3])}`;
+      }
+      i = nalIdx;
+    }
+  }
+  return "avc1.42E01E";
+}
+
+interface RemoteScreenPanelProps {
+  adbFound: boolean;
+  hasDevice: boolean;
+  compact?: boolean;
+}
+
+export function RemoteScreenPanel({ adbFound, hasDevice, compact = false }: RemoteScreenPanelProps) {
+  const [quality, setQuality] = useState<QualityPreset>("balanced");
+  const [connected, setConnected] = useState(false);
+  const [connecting, setConnecting] = useState(false);
+  const [activeMode, setActiveMode] = useState<"h264" | "snapshot" | null>(null);
+  const [resolution, setResolution] = useState<string>("-");
+  const [statusText, setStatusText] = useState("点击「连接画面」在浏览器内实时查看并操控真机。");
+  const [fps, setFps] = useState(0);
+  const [snapshotSrc, setSnapshotSrc] = useState<string | null>(null);
+  const [textInput, setTextInput] = useState("");
+  const [focused, setFocused] = useState(false);
+
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const imgRef = useRef<HTMLImageElement | null>(null);
+  const wsRef = useRef<WebSocket | null>(null);
+  const decoderRef = useRef<VideoDecoder | null>(null);
+  const configBufRef = useRef<Uint8Array | null>(null);
+  const waitingKeyRef = useRef(true);
+  const frameCountRef = useRef(0);
+  const tsRef = useRef(0);
+  const snapUrlRef = useRef<string | null>(null);
+  const pointerDownRef = useRef<{ x: number; y: number; t: number } | null>(null);
+
+  const cleanupDecoder = useCallback(() => {
+    const dec = decoderRef.current;
+    decoderRef.current = null;
+    configBufRef.current = null;
+    waitingKeyRef.current = true;
+    if (dec && dec.state !== "closed") {
+      try {
+        dec.close();
+      } catch {
+        // ignore
+      }
+    }
+  }, []);
+
+  const disconnect = useCallback(() => {
+    const ws = wsRef.current;
+    wsRef.current = null;
+    if (ws) {
+      ws.onclose = null;
+      ws.onerror = null;
+      ws.onmessage = null;
+      try {
+        ws.close();
+      } catch {
+        // ignore
+      }
+    }
+    cleanupDecoder();
+    setConnected(false);
+    setConnecting(false);
+    setActiveMode(null);
+    setFps(0);
+  }, [cleanupDecoder]);
+
+  const sendControl = useCallback((payload: Record<string, unknown>) => {
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(payload));
+    }
+  }, []);
+
+  const connect = useCallback(
+    (presetOverride?: QualityPreset, forceSnapshot = false) => {
+      disconnect();
+      if (!adbFound || !hasDevice) {
+        setStatusText("未检测到已就绪的 ADB 设备（USB 或局域网无线 ADB）。");
+        return;
+      }
+
+      const qKey = presetOverride ?? quality;
+      const q = QUALITY_CONFIG[qKey];
+      const useSnapshot = forceSnapshot || q.mode === "snapshot" || !hasWebCodecs();
+      const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+      const params = new URLSearchParams({
+        mode: useSnapshot ? "snapshot" : "auto",
+        max_size: String(q.maxSize),
+        max_fps: String(q.maxFps),
+        bit_rate: String(q.bitRate),
+        snap_fps: String(q.snapFps),
+      });
+      const wsUrl = `${proto}//${window.location.host}/local/remote/ws?${params.toString()}`;
+
+      setConnecting(true);
+      setStatusText(
+        !hasWebCodecs() && q.mode !== "snapshot"
+          ? "当前浏览器非安全上下文/不支持 WebCodecs，使用兼容快照流连接中..."
+          : "正在启动远控视频流..."
+      );
+
+      const ws = new WebSocket(wsUrl);
+      ws.binaryType = "arraybuffer";
+      wsRef.current = ws;
+
+      ws.onopen = () => {
+        setConnecting(false);
+        setConnected(true);
+        tsRef.current = 0;
+        frameCountRef.current = 0;
+      };
+
+      ws.onmessage = (ev) => {
+        if (typeof ev.data === "string") {
+          try {
+            const msg = JSON.parse(ev.data);
+            if (msg.type === "meta") {
+              setActiveMode(msg.mode === "h264" ? "h264" : "snapshot");
+              setResolution(`${msg.width}×${msg.height}`);
+              if (canvasRef.current && msg.width > 0 && msg.height > 0) {
+                canvasRef.current.width = msg.width;
+                canvasRef.current.height = msg.height;
+              }
+              const extra = msg.note ? ` · ${msg.note}` : msg.scrcpy_version ? ` · scrcpy ${msg.scrcpy_version}` : "";
+              setStatusText(`${msg.mode === "h264" ? "H.264 硬件编码流" : "PNG 快照流"}${extra}`);
+            } else if (msg.type === "error") {
+              setStatusText(`错误：${msg.message}`);
+            } else if (msg.type === "warn") {
+              setStatusText(`提示：${msg.message}`);
+            }
+          } catch {
+            // ignore
+          }
+          return;
+        }
+
+        const buf = new Uint8Array(ev.data as ArrayBuffer);
+        if (buf.length < 2) return;
+        const flag = buf[0];
+        const payload = buf.subarray(1);
+
+        if (flag === FRAME_PNG_SNAPSHOT) {
+          const blob = new Blob([payload], { type: "image/png" });
+          const nextUrl = URL.createObjectURL(blob);
+          if (snapUrlRef.current) URL.revokeObjectURL(snapUrlRef.current);
+          snapUrlRef.current = nextUrl;
+          setSnapshotSrc(nextUrl);
+          frameCountRef.current += 1;
+          return;
+        }
+
+        // H.264 WebCodecs path
+        if (flag === FRAME_H264_CONFIG) {
+          configBufRef.current = new Uint8Array(payload);
+          const codec = extractAvcCodec(payload);
+          cleanupDecoder();
+          configBufRef.current = new Uint8Array(payload);
+          waitingKeyRef.current = true;
+          try {
+            const dec = new VideoDecoder({
+              output: (frame: VideoFrame) => {
+                const canvas = canvasRef.current;
+                if (canvas) {
+                  if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+                    canvas.width = frame.displayWidth;
+                    canvas.height = frame.displayHeight;
+                    setResolution(`${frame.displayWidth}×${frame.displayHeight}`);
+                  }
+                  const ctx = canvas.getContext("2d");
+                  if (ctx) ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
+                }
+                frame.close();
+                frameCountRef.current += 1;
+              },
+              error: (err: DOMException) => {
+                setStatusText(`H.264 解码失败（${err.message}），正在自动降级为快照流...`);
+                connect(qKey, true);
+              },
+            });
+            dec.configure({ codec, optimizeForLatency: true });
+            decoderRef.current = dec;
+          } catch (err) {
+            setStatusText(`WebCodecs 初始化失败（${String(err)}），正在降级为快照流...`);
+            connect(qKey, true);
+          }
+          return;
+        }
+
+        const dec = decoderRef.current;
+        if (!dec || dec.state !== "configured") return;
+        const isKey = flag === FRAME_H264_KEY;
+        if (waitingKeyRef.current && !isKey) return;
+        if (flag !== FRAME_H264_KEY && flag !== FRAME_H264_DELTA) return;
+
+        let chunkData = payload;
+        if (isKey && configBufRef.current) {
+          const merged = new Uint8Array(configBufRef.current.length + payload.length);
+          merged.set(configBufRef.current, 0);
+          merged.set(payload, configBufRef.current.length);
+          chunkData = merged;
+        }
+
+        tsRef.current += Math.round(1_000_000 / Math.max(1, q.maxFps));
+        try {
+          dec.decode(
+            new EncodedVideoChunk({
+              type: isKey ? "key" : "delta",
+              timestamp: tsRef.current,
+              data: chunkData,
+            })
+          );
+          if (isKey) waitingKeyRef.current = false;
+        } catch {
+          waitingKeyRef.current = true;
+        }
+      };
+
+      ws.onerror = () => {
+        setStatusText("远控 WebSocket 连接异常。");
+      };
+
+      ws.onclose = () => {
+        cleanupDecoder();
+        setConnected(false);
+        setConnecting(false);
+        setActiveMode(null);
+        setFps(0);
+      };
+    },
+    [adbFound, hasDevice, quality, disconnect, cleanupDecoder]
+  );
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setFps(frameCountRef.current);
+      frameCountRef.current = 0;
+    }, 1000);
+    return () => {
+      window.clearInterval(timer);
+      disconnect();
+      if (snapUrlRef.current) URL.revokeObjectURL(snapUrlRef.current);
+    };
+  }, [disconnect]);
+
+  const getNormalizedCoords = (e: React.PointerEvent<HTMLElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+    const y = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
+    return { x, y };
+  };
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLElement>) => {
+    if (!connected || e.button !== 0) return;
+    e.currentTarget.setPointerCapture?.(e.pointerId);
+    const { x, y } = getNormalizedCoords(e);
+    pointerDownRef.current = { x, y, t: performance.now() };
+  };
+
+  const handlePointerUp = (e: React.PointerEvent<HTMLElement>) => {
+    const start = pointerDownRef.current;
+    pointerDownRef.current = null;
+    if (!connected || !start) return;
+    const end = getNormalizedCoords(e);
+    const dist = Math.hypot(end.x - start.x, end.y - start.y);
+    const dt = Math.round(performance.now() - start.t);
+    if (dist < 0.012) {
+      sendControl({ type: "tap", x: end.x, y: end.y });
+    } else {
+      sendControl({
+        type: "swipe",
+        x1: start.x,
+        y1: start.y,
+        x2: end.x,
+        y2: end.y,
+        duration_ms: Math.max(60, Math.min(dt, 2000)),
+      });
+    }
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (!connected || !focused) return;
+    const mapped = SPECIAL_KEY_MAP[e.key];
+    if (mapped) {
+      e.preventDefault();
+      sendControl({ type: "key", keycode: mapped });
+    } else if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const code = e.key.charCodeAt(0);
+      if (code >= 32 && code < 127) {
+        e.preventDefault();
+        sendControl({ type: "text", text: e.key });
+      }
+    }
+  };
+
+  const handleSendText = () => {
+    const val = textInput;
+    if (!val) return;
+    sendControl({ type: "text", text: val });
+    setTextInput("");
+  };
+
+  return (
+    <div className={`remote-panel ${compact ? "remote-panel-compact" : ""}`}>
+      <div className="toolbar">
+        <div className="row gap-xs flex-wrap">
+          {connected || connecting ? (
+            <button className="btn btn-xs btn-danger" onClick={disconnect}>
+              断开画面
+            </button>
+          ) : (
+            <button
+              className="btn btn-xs btn-primary"
+              disabled={!adbFound || !hasDevice}
+              onClick={() => connect()}
+            >
+              ▶ 连接画面
+            </button>
+          )}
+          <select
+            className="select select-xs"
+            value={quality}
+            onChange={(e) => {
+              const next = e.target.value as QualityPreset;
+              setQuality(next);
+              if (connected) connect(next);
+            }}
+          >
+            {(Object.keys(QUALITY_CONFIG) as QualityPreset[]).map((k) => (
+              <option key={k} value={k}>
+                {QUALITY_CONFIG[k].label}
+              </option>
+            ))}
+          </select>
+          <span className="muted-inline mono">
+            {connected ? `${resolution} · ${fps} fps` : ""}
+          </span>
+        </div>
+
+        <div className="row gap-xs flex-wrap">
+          <button className="btn btn-xs btn-secondary" disabled={!connected} onClick={() => sendControl({ type: "key", keycode: "back" })}>
+            返回
+          </button>
+          <button className="btn btn-xs btn-secondary" disabled={!connected} onClick={() => sendControl({ type: "key", keycode: "home" })}>
+            主页
+          </button>
+          <button className="btn btn-xs btn-secondary" disabled={!connected} onClick={() => sendControl({ type: "key", keycode: "recents" })}>
+            多任务
+          </button>
+          <button className="btn btn-xs btn-secondary" disabled={!connected} onClick={() => sendControl({ type: "key", keycode: "esc" })}>
+            Esc
+          </button>
+          <button className="btn btn-xs btn-secondary" disabled={!connected} onClick={() => sendControl({ type: "key", keycode: "enter" })}>
+            Enter
+          </button>
+        </div>
+      </div>
+
+      <div className="subbar row justify-between gap-sm">
+        <span>{statusText}</span>
+        {connected && (
+          <div className="row gap-xs">
+            <input
+              className="input input-xs"
+              placeholder="发送 ASCII 文本..."
+              value={textInput}
+              onChange={(e) => setTextInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") handleSendText();
+              }}
+            />
+            <button className="btn btn-xs btn-secondary" onClick={handleSendText}>
+              发送
+            </button>
+          </div>
+        )}
+      </div>
+
+      <div
+        className={`remote-stage ${focused ? "remote-stage-focused" : ""}`}
+        tabIndex={0}
+        onFocus={() => setFocused(true)}
+        onBlur={() => setFocused(false)}
+        onKeyDown={handleKeyDown}
+        title="点击画面即可操控与捕获键盘（支持方向键、Enter、Esc、Backspace 与 ASCII 输入）"
+      >
+        {activeMode === "snapshot" && snapshotSrc ? (
+          <img
+            ref={imgRef}
+            className="remote-surface"
+            src={snapshotSrc}
+            alt="Remote screen"
+            draggable={false}
+            onPointerDown={handlePointerDown}
+            onPointerUp={handlePointerUp}
+          />
+        ) : (
+          <canvas
+            ref={canvasRef}
+            className={`remote-surface ${connected && activeMode === "h264" ? "" : "hidden"}`}
+            onPointerDown={handlePointerDown}
+            onPointerUp={handlePointerUp}
+          />
+        )}
+
+        {!connected && !connecting && (
+          <div className="empty-state">
+            <p>支持鼠标点击、拖拽滑动与键盘输入（聚焦画面后直接键入）。</p>
+            <p className="muted-text">
+              本机 <code>localhost</code> 优先使用 <code>scrcpy-server</code> H.264 硬件编码流（WebCodecs 低延迟解码）；
+              局域网普通 HTTP 访问时自动降级为兼容快照流。
+            </p>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

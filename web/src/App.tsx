@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   analyzeLog,
   captureScreenshot,
+  connectEndpoint,
   deleteApp,
   deletePrefix,
   fetchAgentInfo,
@@ -21,6 +22,7 @@ import {
 } from "./api";
 import { DiagnosticsPanel } from "./components/DiagnosticsPanel";
 import { LogcatPanel } from "./components/LogcatPanel";
+import { RemoteScreenPanel } from "./components/RemoteScreenPanel";
 import { Sidebar } from "./components/Sidebar";
 import { TopBar } from "./components/TopBar";
 import { VirtualLogList } from "./components/VirtualLogList";
@@ -37,7 +39,7 @@ import type {
   RunRecord,
 } from "./types";
 
-type TabId = "logs" | "diagnostics" | "logcat";
+type TabId = "logs" | "diagnostics" | "logcat" | "remote";
 type StreamFilter = "all" | "stdout" | "stderr" | "proton_log" | "err" | "warn" | "fixme";
 
 const MAX_LOG_ENTRIES = 100000;
@@ -112,6 +114,13 @@ export default function App() {
   const [scrcpyBusy, setScrcpyBusy] = useState(false);
   const [screencapBusy, setScreencapBusy] = useState(false);
   const [screenshotUrl, setScreenshotUrl] = useState<string | null>(null);
+  const [splitRemote, setSplitRemote] = useState(false);
+  const [connectOpen, setConnectOpen] = useState(false);
+  const [connUrl, setConnUrl] = useState("http://127.0.0.1:18080");
+  const [connToken, setConnToken] = useState("");
+  const [connAdb, setConnAdb] = useState("");
+  const [connSave, setConnSave] = useState(true);
+  const [connBusy, setConnBusy] = useState(false);
 
   const esRef = useRef<EventSource | null>(null);
   const lineCounterRef = useRef(0);
@@ -439,6 +448,41 @@ export default function App() {
     }
   };
 
+  const handleOpenConnect = () => {
+    setConnUrl(localStatus?.agent_url || "http://127.0.0.1:18080");
+    setConnToken("");
+    setConnAdb(
+      localStatus?.serial && localStatus.serial.includes(":") ? localStatus.serial : ""
+    );
+    setConnectOpen(true);
+  };
+
+  const handleApplyConnect = async (override?: {
+    agent_url: string;
+    token?: string | null;
+    adb_address?: string | null;
+  }) => {
+    setConnBusy(true);
+    try {
+      const payload = override
+        ? { ...override, save: connSave }
+        : {
+            agent_url: connUrl.trim(),
+            token: connToken.trim() || null,
+            adb_address: connAdb.trim() || null,
+            save: connSave,
+          };
+      const res = await connectEndpoint(payload);
+      showToast("ok", `已切换至 ${res.agent_url}${res.adb_message ? ` (${res.adb_message})` : ""}`);
+      setConnectOpen(false);
+      await refreshAll();
+    } catch (err) {
+      showToast("err", `连接失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setConnBusy(false);
+    }
+  };
+
   const handleToggleScrcpy = async () => {
     setScrcpyBusy(true);
     try {
@@ -532,6 +576,7 @@ export default function App() {
         scrcpyBusy={scrcpyBusy}
         screencapBusy={screencapBusy}
         onRefresh={() => void refreshAll()}
+        onOpenConnect={handleOpenConnect}
         onToggleScrcpy={() => void handleToggleScrcpy()}
         onScreencap={() => void handleScreencap()}
       />
@@ -607,116 +652,232 @@ export default function App() {
               >
                 adb logcat
               </button>
+              <button
+                className={`tab ${tab === "remote" ? "tab-active" : ""}`}
+                onClick={() => {
+                  setSplitRemote(false);
+                  setTab("remote");
+                }}
+              >
+                远程操控
+              </button>
             </div>
 
-            {activeRun && (
-              <div className="run-meta-bar">
-                <span className="mono">{activeRun.run_id}</span>
-                <span>
-                  {activeRun.app}/{activeRun.exe}
-                </span>
-                <span
-                  className={`run-badge ${
-                    activeRun.status === "running"
-                      ? "st-run"
-                      : activeRun.exit_code === 0
-                      ? "st-ok"
-                      : "st-err"
-                  }`}
-                >
-                  {activeRun.status}
-                  {activeRun.exit_code !== null ? ` (${activeRun.exit_code})` : ""}
-                </span>
-                {activeRun.status !== "running" && (
-                  <span className="muted-inline">{(activeRun.duration_ms / 1000).toFixed(2)}s</span>
-                )}
-              </div>
-            )}
+            <div className="row gap-sm">
+              <button
+                className={`btn btn-xs ${splitRemote ? "btn-primary" : "btn-secondary"}`}
+                onClick={() => {
+                  if (tab === "remote") setTab("logs");
+                  setSplitRemote((v) => !v);
+                }}
+                title="开启/关闭左侧远程画面 + 右侧调试日志分屏模式"
+              >
+                {splitRemote ? "关闭分屏" : "分屏操控"}
+              </button>
+
+              {activeRun && (
+                <div className="run-meta-bar">
+                  <span className="mono">{activeRun.run_id}</span>
+                  <span>
+                    {activeRun.app}/{activeRun.exe}
+                  </span>
+                  <span
+                    className={`run-badge ${
+                      activeRun.status === "running"
+                        ? "st-run"
+                        : activeRun.exit_code === 0
+                        ? "st-ok"
+                        : "st-err"
+                    }`}
+                  >
+                    {activeRun.status}
+                    {activeRun.exit_code !== null ? ` (${activeRun.exit_code})` : ""}
+                  </span>
+                  {activeRun.status !== "running" && (
+                    <span className="muted-inline">{(activeRun.duration_ms / 1000).toFixed(2)}s</span>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
 
-          {tab === "logs" && (
-            <div className="logs-panel">
-              <div className="toolbar">
-                <div className="row gap-xs flex-wrap">
-                  {(
-                    [
-                      ["all", "全部"],
-                      ["stdout", "stdout"],
-                      ["stderr", "stderr"],
-                      ["proton_log", "proton"],
-                      ["err", "err:"],
-                      ["warn", "warn:"],
-                      ["fixme", "fixme:"],
-                    ] as [StreamFilter, string][]
-                  ).map(([key, label]) => (
-                    <button
-                      key={key}
-                      className={`btn btn-xs ${streamFilter === key ? "btn-primary" : "btn-secondary"}`}
-                      onClick={() => setStreamFilter(key)}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-
-                <div className="row gap-xs">
-                  <input
-                    className="input input-sm"
-                    placeholder="搜索日志..."
-                    value={searchText}
-                    onChange={(e) => setSearchText(e.target.value)}
-                  />
-                  <label className="checkbox-inline" title="启用正则表达式搜索">
-                    <input
-                      type="checkbox"
-                      checked={useRegex}
-                      onChange={(e) => setUseRegex(e.target.checked)}
-                    />
-                    正则
-                  </label>
-                  <label className="checkbox-inline">
-                    <input
-                      type="checkbox"
-                      checked={autoScroll}
-                      onChange={(e) => setAutoScroll(e.target.checked)}
-                    />
-                    跟随滚动
-                  </label>
-                  <button
-                    className="btn btn-xs btn-secondary"
-                    disabled={logs.length === 0}
-                    onClick={handleExportLog}
-                  >
-                    导出 .log
-                  </button>
-                </div>
+          <div className={`main-body ${splitRemote ? "main-body-split" : ""}`}>
+            {splitRemote && tab !== "remote" && (
+              <div className="split-left">
+                <RemoteScreenPanel
+                  adbFound={Boolean(localStatus?.adb_found)}
+                  hasDevice={Boolean(localStatus?.device)}
+                  compact
+                />
               </div>
+            )}
 
-              <VirtualLogList
-                entries={filteredLogs}
-                autoScroll={autoScroll}
-                highlightLine={highlightLine}
-                emptyText={
-                  activeRun
-                    ? "当前筛选条件下无匹配日志。"
-                    : "在左侧上传并选择 .exe，点击「启动运行」即可实时查看真机日志流。"
-                }
-              />
+            <div className="split-right">
+              {tab === "logs" && (
+                <div className="logs-panel">
+                  <div className="toolbar">
+                    <div className="row gap-xs flex-wrap">
+                      {(
+                        [
+                          ["all", "全部"],
+                          ["stdout", "stdout"],
+                          ["stderr", "stderr"],
+                          ["proton_log", "proton"],
+                          ["err", "err:"],
+                          ["warn", "warn:"],
+                          ["fixme", "fixme:"],
+                        ] as [StreamFilter, string][]
+                      ).map(([key, label]) => (
+                        <button
+                          key={key}
+                          className={`btn btn-xs ${streamFilter === key ? "btn-primary" : "btn-secondary"}`}
+                          onClick={() => setStreamFilter(key)}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="row gap-xs">
+                      <input
+                        className="input input-sm"
+                        placeholder="搜索日志..."
+                        value={searchText}
+                        onChange={(e) => setSearchText(e.target.value)}
+                      />
+                      <label className="checkbox-inline" title="启用正则表达式搜索">
+                        <input
+                          type="checkbox"
+                          checked={useRegex}
+                          onChange={(e) => setUseRegex(e.target.checked)}
+                        />
+                        正则
+                      </label>
+                      <label className="checkbox-inline">
+                        <input
+                          type="checkbox"
+                          checked={autoScroll}
+                          onChange={(e) => setAutoScroll(e.target.checked)}
+                        />
+                        跟随滚动
+                      </label>
+                      <button
+                        className="btn btn-xs btn-secondary"
+                        disabled={logs.length === 0}
+                        onClick={handleExportLog}
+                      >
+                        导出 .log
+                      </button>
+                    </div>
+                  </div>
+
+                  <VirtualLogList
+                    entries={filteredLogs}
+                    autoScroll={autoScroll}
+                    highlightLine={highlightLine}
+                    emptyText={
+                      activeRun
+                        ? "当前筛选条件下无匹配日志。"
+                        : "在左侧上传并选择 .exe，点击「启动运行」即可实时查看真机日志流。"
+                    }
+                  />
+                </div>
+              )}
+
+              {tab === "diagnostics" && (
+                <DiagnosticsPanel diagnostics={diagnostics} onJumpToLine={handleJumpToLine} />
+              )}
+
+              {tab === "logcat" && (
+                <LogcatPanel
+                  adbFound={Boolean(localStatus?.adb_found)}
+                  presets={localStatus?.logcat_presets ?? {}}
+                />
+              )}
+
+              {tab === "remote" && (
+                <RemoteScreenPanel
+                  adbFound={Boolean(localStatus?.adb_found)}
+                  hasDevice={Boolean(localStatus?.device)}
+                />
+              )}
             </div>
-          )}
-
-          {tab === "diagnostics" && (
-            <DiagnosticsPanel diagnostics={diagnostics} onJumpToLine={handleJumpToLine} />
-          )}
-
-          {tab === "logcat" && (
-            <LogcatPanel
-              adbFound={Boolean(localStatus?.adb_found)}
-              presets={localStatus?.logcat_presets ?? {}}
-            />
-          )}
+          </div>
         </main>
       </div>
+
+      {connectOpen && (
+        <div className="modal-backdrop" onClick={() => setConnectOpen(false)}>
+          <div className="modal modal-sm" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <span>切换连接（USB / 局域网）</span>
+              <button className="btn btn-xs btn-secondary" onClick={() => setConnectOpen(false)}>
+                关闭
+              </button>
+            </div>
+            <div className="modal-body">
+              <div className="field">
+                <label className="label">设备端 Agent 地址</label>
+                <input
+                  className="input"
+                  placeholder="http://192.168.1.50:18080"
+                  value={connUrl}
+                  onChange={(e) => setConnUrl(e.target.value)}
+                />
+              </div>
+              <div className="field">
+                <label className="label">Bearer Token（`dd_agent.py --lan` 启动时打印）</label>
+                <input
+                  className="input"
+                  type="password"
+                  placeholder="USB 模式留空"
+                  value={connToken}
+                  onChange={(e) => setConnToken(e.target.value)}
+                />
+              </div>
+              <div className="field">
+                <label className="label">无线 ADB 地址（可选，用于局域网远控/截屏/logcat）</label>
+                <input
+                  className="input"
+                  placeholder="192.168.1.50:5555"
+                  value={connAdb}
+                  onChange={(e) => setConnAdb(e.target.value)}
+                />
+              </div>
+              <label className="checkbox-inline mt-md">
+                <input
+                  type="checkbox"
+                  checked={connSave}
+                  onChange={(e) => setConnSave(e.target.checked)}
+                />
+                保存到 ~/.ddbg/config.json（CLI 与 `ddbg mcp` 同步生效）
+              </label>
+              <div className="row justify-between gap-sm mt-md">
+                <button
+                  className="btn btn-secondary"
+                  disabled={connBusy}
+                  onClick={() =>
+                    void handleApplyConnect({
+                      agent_url: "http://127.0.0.1:18080",
+                      token: null,
+                      adb_address: null,
+                    })
+                  }
+                >
+                  切回 USB 模式
+                </button>
+                <button
+                  className="btn btn-primary"
+                  disabled={connBusy || !connUrl.trim()}
+                  onClick={() => void handleApplyConnect()}
+                >
+                  {connBusy ? "连接中..." : "应用并连接"}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {screenshotUrl && (
         <div className="modal-backdrop" onClick={() => setScreenshotUrl(null)}>

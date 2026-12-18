@@ -18,6 +18,7 @@ import typer
 from ddbg import __version__
 from ddbg.adb import (
     AdbError,
+    adb_connect,
     check_phantom_status,
     ensure_forward,
     find_adb,
@@ -583,6 +584,84 @@ def ui(
     if open_browser:
         threading.Timer(0.8, lambda: webbrowser.open(ui_url)).start()
     uvicorn.run(fastapi_app, host=host, port=port, log_level="warning")
+
+
+@app.command()
+def connect(
+    target: Annotated[str, typer.Argument(help="Agent host or URL (e.g. 192.168.1.50 or http://192.168.1.50:18080, or 'usb' to reset to 127.0.0.1:18080).")],
+    token: Annotated[Optional[str], typer.Option("--token", "-t", help="Bearer token printed by `dd_agent.py --lan`.")] = None,
+    adb_port: Annotated[Optional[int], typer.Option("--adb-port", help="Optional wireless ADB port (e.g. 5555) to run `adb connect`.")] = None,
+    save: Annotated[bool, typer.Option("--save/--no-save", help="Save connection target to ~/.ddbg/config.json.")] = True,
+) -> None:
+    """Connect to a DroidDeck agent over LAN (or reset back to USB) and verify reachability."""
+    raw = target.strip()
+    if raw.lower() == "usb":
+        agent_url = "http://127.0.0.1:18080"
+        resolved_token: str | None = None
+        serial: str | None = None
+    else:
+        agent_url = raw.rstrip("/")
+        if "://" not in agent_url:
+            agent_url = f"http://{agent_url}"
+        parsed = urllib.parse.urlsplit(agent_url)
+        if parsed.port is None:
+            agent_url = f"{parsed.scheme}://{parsed.hostname}:18080{parsed.path}"
+        resolved_token = token.strip() if token and token.strip() else None
+        serial = None
+
+        if adb_port is not None:
+            adb_path = find_adb(DdbgConfig.load().adb_path)
+            if not adb_path:
+                err_console.print("[red]ADB not found.[/red] Cannot run wireless `adb connect`.")
+                raise typer.Exit(code=1)
+            host = parsed.hostname or raw
+            adb_addr = f"{host}:{adb_port}"
+            try:
+                msg = adb_connect(adb_path, adb_addr)
+                console.print(f"[green]ADB connected:[/green] {msg}")
+                serial = adb_addr
+            except AdbError as exc:
+                err_console.print(f"[red]ADB connect failed:[/red] {exc}")
+                raise typer.Exit(code=1)
+
+    with AgentClient(agent_url, token=resolved_token) as client:
+        try:
+            info = client.info()
+        except (AgentConnectionError, AgentAPIError) as exc:
+            err_console.print(f"[red]Agent verification failed at {agent_url}:[/red] {exc}")
+            raise typer.Exit(code=1)
+
+    console.print(
+        f"[green]Connected[/green] to [bold]{info.get('hostname')}[/bold] ({agent_url}, "
+        f"v{info.get('version')}, {'MOCK' if info.get('mock') else 'DEVICE'})"
+    )
+    if save:
+        cfg = DdbgConfig.load()
+        cfg.agent_url = agent_url
+        cfg.token = resolved_token
+        cfg.serial = serial
+        cfg.save()
+        console.print(f"[dim]Saved configuration to {DEFAULT_CONFIG_PATH}[/dim]")
+
+
+@app.command()
+def mcp(
+    read_only: Annotated[bool, typer.Option("--read-only", help="Disable all mutating tools (push/run/kill/prefix reset/input).")] = False,
+    allow_input: Annotated[bool, typer.Option("--allow-input/--no-input", help="Allow or disable screen touch/key injection via ddbg_input.")] = True,
+    no_adb: Annotated[bool, typer.Option("--no-adb", help="Disable local ADB checks/forwarding/screenshot/logcat/input.")] = False,
+    url: Annotated[Optional[str], typer.Option("--url", help="Override upstream device agent URL.")] = None,
+    token: Annotated[Optional[str], typer.Option("--token", help="Override upstream Bearer token.")] = None,
+) -> None:
+    """Start the MCP (Model Context Protocol) stdio server for AI Agent collaborative debugging."""
+    from ddbg.mcp_server import run_mcp_stdio
+
+    run_mcp_stdio(
+        agent_url=url,
+        token=token,
+        no_adb=no_adb,
+        read_only=read_only,
+        allow_input=allow_input,
+    )
 
 
 @app.command()

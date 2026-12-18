@@ -12,6 +12,8 @@ export interface LogcatPresetMeta {
 
 export interface ScrcpyStatus {
   available: boolean;
+  server_available?: boolean;
+  version?: string | null;
   binary: string | null;
   running: boolean;
   pid: number | null;
@@ -29,6 +31,9 @@ export interface AdbDevice {
 export interface LocalStatus {
   version: string;
   agent_url: string;
+  has_token?: boolean;
+  no_adb?: boolean;
+  serial?: string | null;
   connection_mode: "usb" | "lan";
   adb_found: boolean;
   adb_error: string | null;

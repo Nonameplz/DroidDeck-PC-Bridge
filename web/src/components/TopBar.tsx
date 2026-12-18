@@ -7,6 +7,7 @@ interface TopBarProps {
   scrcpyBusy: boolean;
   screencapBusy: boolean;
   onRefresh: () => void;
+  onOpenConnect: () => void;
   onToggleScrcpy: () => void;
   onScreencap: () => void;
 }
@@ -18,6 +19,7 @@ export function TopBar({
   scrcpyBusy,
   screencapBusy,
   onRefresh,
+  onOpenConnect,
   onToggleScrcpy,
   onScreencap,
 }: TopBarProps) {
@@ -53,9 +55,13 @@ export function TopBar({
               : "Agent 离线"}
           </span>
 
-          <span className="pill pill-neutral" title={localStatus?.agent_url || ""}>
-            {mode} · {deviceLabel}
-          </span>
+          <button
+            className="pill pill-neutral pill-btn"
+            onClick={onOpenConnect}
+            title="点击切换 USB / 局域网连接与无线 ADB"
+          >
+            {mode} · {deviceLabel} ▾
+          </button>
 
           <span
             className={`pill ${agentInfo?.env_snapshot_loaded ? "pill-info" : "pill-neutral"}`}
