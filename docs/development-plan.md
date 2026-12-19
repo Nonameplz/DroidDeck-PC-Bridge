@@ -233,10 +233,10 @@ flowchart LR
 
 目标：从“单次交互调试工具”升级为“自动化兼容性测试与 Game Mode 原生联调平台”。
 
-- [ ] **3.1 `ddbg batch` 批量测试与可视化报告 (`batch.py`)**
-  - 支持目录通配符（`ddbg batch ./suite/*.exe`）及 YAML 测试清单（为每个 `.exe` 单独配置参数、超时、判定策略：`exit_zero` 适用于 CLI、`stay_alive` 适用于 GUI/3D 程序）。
-  - 对 `stay_alive` 类程序：稳定运行至超时阈值后，自动调用 `adb exec-out screencap -p` 保存首屏/运行截图，再安全强杀并归档日志。
-  - 自动输出 **Markdown 报告**（适合提交文档/Issue）与 **自包含 HTML 报告**（内嵌截图缩略图、状态筛选、耗时统计、归因汇总与错误片段折叠）。
+- [x] **3.1 `ddbg batch` 批量测试与可视化报告 (`batch.py`)**
+  - 支持目录/多文件/通配符（`ddbg batch ./suite/*.exe`）及 YAML/JSON 测试清单（参考 `tests/fixtures/sample_batch.yaml`），支持按用例配置参数、预设、环境变量、Prefix 模板（`batch_{id}`）、超时、日志正则断言（`expect_patterns`/`forbid_patterns`）及判定策略（`exit_zero` 适用于 CLI、`stay_alive` 适用于 GUI/3D 程序），并支持 `--only`、`--fail-fast`、`--open`。
+  - 对 `stay_alive` 类程序：在 PC 端监控稳定运行满阈值后，先调用 `adb exec-out screencap -p [-d <display_id>]` 保存运行期画面截图，再调用 `kill_run` 安全强杀并归档全量日志与自动归因结果（同时向 Agent 注入兜底超时防孤儿进程）。
+  - 自动输出 **Markdown 报告**（`report.md`）、**自包含单文件 HTML 报告**（`report.html`，内嵌 Base64 截图缩略图与点击放大 Lightbox、状态筛选、关键字搜索、耗时统计、归因建议与错误片段折叠）及机器可读 `report.json`；补充 `tests/test_batch.py` 端到端测试。
 - [ ] **3.2 局域网安全模式与高级执行模式**
   - 完善 `--lan` 模式：Agent 启动输出一次性随机 Token 与连接指引；PC 端支持 `ddbg connect <url> --token <token>` 切换无线调试。
   - 大型目录（>500MB）同步加速：支持 `.tar` 流式打包传输，或可选 `adb push` 快速直传。

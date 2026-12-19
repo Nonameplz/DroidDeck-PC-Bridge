@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from pathlib import Path
-import re
 from typing import Annotated, Optional
 import urllib.parse
 import webbrowser
@@ -26,12 +26,14 @@ from ddbg.adb import (
     list_devices,
     pick_device,
     push_file,
+    screencap,
 )
 from ddbg.analyzer import Diagnostic, analyze_logs
+from ddbg.batch import BatchCase, CaseResult, load_batch_spec, run_batch_suite
 from ddbg.client import AgentAPIError, AgentClient, AgentConnectionError
 from ddbg.config import DEFAULT_CONFIG_PATH, DdbgConfig
 from ddbg.presets import list_presets, resolve_preset_env
-from ddbg.sync import compute_sync_plan, scan_local_path
+from ddbg.sync import compute_sync_plan, sanitize_app_name, scan_local_path
 
 app = typer.Typer(
     name="ddbg",
@@ -365,7 +367,7 @@ def push(
         err_console.print(f"[red]Path not found:[/red] {path}")
         raise typer.Exit(code=1)
 
-    resolved_name = app_name or re.sub(r"[^A-Za-z0-9._-]", "_", path.stem)
+    resolved_name = app_name or sanitize_app_name(path.stem)
     client, _cfg, _target_url = _build_client(url, token, no_adb=no_adb)
     try:
         with client:
@@ -648,6 +650,153 @@ def connect(
         cfg.serial = serial
         cfg.save()
         console.print(f"[dim]Saved configuration to {DEFAULT_CONFIG_PATH}[/dim]")
+
+
+@app.command()
+def batch(
+    targets: Annotated[list[str], typer.Argument(help="YAML/JSON manifest path, or one/more .exe paths, directories, or globs (e.g. ./suite/*.exe).")],
+    output: Annotated[Optional[Path], typer.Option("--output", "-o", help="Report output directory (default: ./ddbg-reports/batch-<timestamp>).")] = None,
+    name: Annotated[Optional[str], typer.Option("--name", help="Override suite display name in reports.")] = None,
+    strategy: Annotated[Optional[str], typer.Option("--strategy", help="Override verdict strategy: exit_zero or stay_alive.")] = None,
+    timeout: Annotated[Optional[float], typer.Option("--timeout", "-t", help="Override timeout/stay-alive threshold in seconds.")] = None,
+    mode: Annotated[Optional[str], typer.Option("--mode", help="Override display mode: gui or headless.")] = None,
+    verb: Annotated[Optional[str], typer.Option("--verb", help="Override runner verb: wine, runinprefix, run, waitforexitandrun.")] = None,
+    proton: Annotated[Optional[str], typer.Option("--proton", "-p", help="Override Proton tool name.")] = None,
+    prefix: Annotated[Optional[str], typer.Option("--prefix", help="Override Wine prefix name (supports {id} template).")] = None,
+    preset: Annotated[Optional[list[str]], typer.Option("--preset", help="Append debug env preset (repeatable).")] = None,
+    env: Annotated[Optional[list[str]], typer.Option("--env", "-e", help="Append KEY=VALUE env override (repeatable).")] = None,
+    only: Annotated[Optional[list[str]], typer.Option("--only", help="Run only matching case IDs/names (repeatable or comma-separated).")] = None,
+    fail_fast: Annotated[bool, typer.Option("--fail-fast", help="Stop remaining cases after the first failure/error.")] = False,
+    no_screenshot: Annotated[bool, typer.Option("--no-screenshot", help="Disable ADB screencap capture for stay_alive cases.")] = False,
+    screenshot_display: Annotated[Optional[str], typer.Option("--screenshot-display", help="Optional Android display ID for `screencap -d <id>`.")] = None,
+    open_report: Annotated[bool, typer.Option("--open", help="Open report.html in default browser when finished.")] = False,
+    no_adb: Annotated[bool, typer.Option("--no-adb", help="Skip ADB forward and disable ADB screenshots.")] = False,
+    url: Annotated[Optional[str], typer.Option("--url", help="Override agent URL.")] = None,
+    token: Annotated[Optional[str], typer.Option("--token", help="Override Bearer token.")] = None,
+) -> None:
+    """Run an automated batch regression suite and generate Markdown + self-contained HTML reports."""
+    try:
+        env_overrides = _parse_env_items(env or []) if env else None
+        spec = load_batch_spec(
+            targets,
+            suite_name=name,
+            strategy=strategy,
+            timeout=timeout,
+            mode=mode,
+            verb=verb,
+            proton=proton,
+            prefix=prefix,
+            presets=preset,
+            env=env_overrides,
+            no_screenshot=no_screenshot,
+            only=only,
+        )
+    except (FileNotFoundError, ValueError, typer.BadParameter) as exc:
+        err_console.print(f"[red]Invalid batch specification:[/red] {exc}")
+        raise typer.Exit(code=2)
+
+    out_dir = output or (Path.cwd() / "ddbg-reports" / f"batch-{datetime.now().strftime('%Y%m%d-%H%M%S')}")
+    client, cfg, _target_url = _build_client(url, token, no_adb=no_adb)
+
+    screenshot_fn = None
+    if not no_adb and not no_screenshot:
+        adb_path = find_adb(cfg.adb_path)
+        if adb_path:
+            try:
+                dev = pick_device(adb_path, cfg.serial)
+                serial_id = dev.serial
+
+                def _capture_png() -> bytes:
+                    return screencap(adb_path, serial=serial_id, display_id=screenshot_display)
+
+                screenshot_fn = _capture_png
+            except AdbError:
+                screenshot_fn = None
+
+    console.print(
+        Panel(
+            f"Suite: [bold]{spec.name}[/bold]\n"
+            f"Cases: [cyan]{len(spec.cases)}[/cyan]\n"
+            f"Output: [dim]{out_dir.resolve()}[/dim]",
+            title="DroidDeck Batch Regression",
+            border_style="cyan",
+        )
+    )
+
+    def _on_start(idx: int, total: int, case: BatchCase) -> None:
+        console.print(
+            f"[bold cyan][{idx}/{total}][/bold cyan] Running [bold]{case.name}[/bold] "
+            f"([dim]{case.id}[/dim], strategy={case.strategy}, mode={case.mode}, timeout={case.timeout:.1f}s)..."
+        )
+
+    def _on_done(idx: int, total: int, res: CaseResult) -> None:
+        style = {
+            "pass": "bold green",
+            "fail": "bold red",
+            "error": "bold yellow",
+            "skipped": "dim",
+        }[res.outcome]
+        shot_tag = " [cyan][screenshot][/cyan]" if res.screenshot_file else ""
+        console.print(
+            f"  [{style}]{res.outcome.upper()}[/{style}] {res.name} "
+            f"({res.duration_ms / 1000:.2f}s){shot_tag} — {res.verdict_reason}"
+        )
+
+    try:
+        with client:
+            report = run_batch_suite(
+                client,
+                spec,
+                out_dir,
+                screenshot_fn=screenshot_fn,
+                fail_fast=fail_fast,
+                on_case_start=_on_start,
+                on_case_done=_on_done,
+            )
+    except (AgentConnectionError, AgentAPIError) as exc:
+        err_console.print(f"[red]Batch run aborted:[/red] {exc}")
+        raise typer.Exit(code=1)
+
+    table = Table(title=f"Batch Summary — {report.suite_name}")
+    table.add_column("Case", style="bold")
+    table.add_column("Strategy")
+    table.add_column("Outcome")
+    table.add_column("Duration", justify="right")
+    table.add_column("Exit", justify="right")
+    table.add_column("Verdict")
+    for r in report.results:
+        badge = {
+            "pass": "[green]PASS[/green]",
+            "fail": "[red]FAIL[/red]",
+            "error": "[yellow]ERROR[/yellow]",
+            "skipped": "[dim]SKIP[/dim]",
+        }[r.outcome]
+        table.add_row(
+            r.case_id,
+            r.strategy,
+            badge,
+            f"{r.duration_ms / 1000:.2f}s",
+            "-" if r.exit_code is None else str(r.exit_code),
+            r.verdict_reason,
+        )
+    console.print(table)
+
+    md_path = (out_dir / "report.md").resolve()
+    html_path = (out_dir / "report.html").resolve()
+    json_path = (out_dir / "report.json").resolve()
+    console.print(
+        f"[bold]Pass rate:[/bold] {report.passed}/{report.total} ({report.pass_rate:.1f}%) "
+        f"| FAIL={report.failed} ERROR={report.errors} SKIP={report.skipped}\n"
+        f"[dim]Markdown:[/dim] {md_path}\n"
+        f"[dim]HTML    :[/dim] {html_path}\n"
+        f"[dim]JSON    :[/dim] {json_path}"
+    )
+
+    if open_report and html_path.is_file():
+        webbrowser.open(html_path.as_uri())
+
+    if report.failed > 0 or report.errors > 0:
+        raise typer.Exit(code=1)
 
 
 @app.command()

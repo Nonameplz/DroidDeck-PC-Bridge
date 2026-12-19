@@ -275,12 +275,19 @@ LOGCAT_PRESETS: dict[str, dict[str, str]] = {
 }
 
 
-def screencap(adb_path: str, serial: str | None = None, timeout: float = 15.0) -> bytes:
-    """Capture a PNG screenshot from the Android device via `adb exec-out screencap -p`."""
+def screencap(
+    adb_path: str,
+    serial: str | None = None,
+    timeout: float = 15.0,
+    display_id: str | None = None,
+) -> bytes:
+    """Capture a PNG screenshot from the Android device via `adb exec-out screencap -p [-d <id>]`."""
     cmd = [adb_path]
     if serial:
         cmd.extend(["-s", serial])
     cmd.extend(["exec-out", "screencap", "-p"])
+    if display_id:
+        cmd.extend(["-d", str(display_id)])
     proc = subprocess.run(cmd, capture_output=True, timeout=timeout, check=False)
     if proc.returncode != 0:
         err = proc.stderr.decode("utf-8", errors="replace").strip()

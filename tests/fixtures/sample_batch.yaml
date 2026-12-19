@@ -1,0 +1,32 @@
+name: "DroidDeck Sample Regression Suite"
+defaults:
+  mode: gui
+  verb: wine
+  prefix: "batch_{id}"
+  timeout: 12
+  strategy: exit_zero
+  presets: []
+  env: {}
+
+cases:
+  - id: cli_smoke
+    name: "CLI Smoke Test"
+    path: ./hello_cli.exe
+    mode: headless
+    strategy: exit_zero
+    timeout: 15
+    expect_patterns:
+      - "OK"
+
+  - id: gui_stay_alive
+    name: "GUI Stay-Alive & Screenshot"
+    target: "app_demo/game.exe"
+    args:
+      - "--rendering-driver"
+      - "vulkan"
+    mode: gui
+    strategy: stay_alive
+    timeout: 12
+    screenshot: true
+    forbid_patterns:
+      - "VK_ERROR_DEVICE_LOST"

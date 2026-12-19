@@ -6,11 +6,27 @@ from dataclasses import dataclass
 import hashlib
 import os
 from pathlib import Path
+import re
 from typing import Callable
 
 from ddbg.client import AgentClient
 
 DEFAULT_IGNORE_DIRS = {".git", "__pycache__", ".venv", "node_modules"}
+_SAFE_APP_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def sanitize_app_name(raw: str, fallback_prefix: str = "app") -> str:
+    """Convert an arbitrary file/folder stem (including CJK/spaces) into a valid Agent app name."""
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", raw).strip("._-")
+    if cleaned and _SAFE_APP_RE.match(cleaned):
+        return cleaned[:128]
+    digest = hashlib.sha256(raw.encode("utf-8", errors="ignore")).hexdigest()[:8]
+    prefix = re.sub(r"[^A-Za-z0-9]", "", fallback_prefix) or "app"
+    if cleaned:
+        candidate = f"{prefix}_{cleaned}_{digest}"[:128]
+        if _SAFE_APP_RE.match(candidate):
+            return candidate
+    return f"{prefix}_{digest}"
 
 
 @dataclass

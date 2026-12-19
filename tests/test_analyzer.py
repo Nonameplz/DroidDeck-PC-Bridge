@@ -59,3 +59,17 @@ def test_dotnet_file_not_found_and_exit_codes() -> None:
 
     clean = analyze_text("Hello world\n", exit_code=0, status="exited")
     assert clean == []
+
+
+def test_vkd3d_d3d12_rule() -> None:
+    log = "\n".join(
+        [
+            "Godot Engine v4.6.3.stable.official",
+            "vkd3d:0024:err:sm6_parser_read_bits Failed assertion: length < 32",
+        ]
+    )
+    diags = analyze_text(log, exit_code=1, status="exited")
+    ids = {d.rule_id for d in diags}
+    assert "vkd3d_d3d12_error" in ids
+    diag = next(d for d in diags if d.rule_id == "vkd3d_d3d12_error")
+    assert any("--rendering-driver vulkan" in s for s in diag.suggestions)

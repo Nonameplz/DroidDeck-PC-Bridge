@@ -61,6 +61,10 @@ _RE_VULKAN = re.compile(
     r"(?:VK_ERROR_[A-Z0-9_]+|vkCreateInstance\s+failed|vkCreateDevice\s+failed|Failed to (?:initialize|create) Vulkan|No Vulkan device|DXVK:\s*No adapters found|VK_ICD_FILENAMES|icd\.json.*not found|ERROR_INCOMPATIBLE_DRIVER)",
     re.IGNORECASE,
 )
+_RE_VKD3D = re.compile(
+    r"(?:vkd3d:[^:\n]*:err:|sm6_parser_read_bits|vkd3d_create_device\s+failed|Failed to create D3D12 device)",
+    re.IGNORECASE,
+)
 _RE_DISPLAY = re.compile(
     r"(?:cannot open display|could not open display|nodrv_CreateWindow|Make sure that your X server is running|failed to connect to wayland|x11drv:.*failed|waylanddrv:.*failed|Application tried to create a window, but no driver could be loaded)",
     re.IGNORECASE,
@@ -114,6 +118,7 @@ def analyze_logs(
 
     dotnet_evidence: list[EvidenceLine] = []
     vulkan_evidence: list[EvidenceLine] = []
+    vkd3d_evidence: list[EvidenceLine] = []
     display_evidence: list[EvidenceLine] = []
     fs_evidence: list[EvidenceLine] = []
     binder_evidence: list[EvidenceLine] = []
@@ -142,6 +147,9 @@ def analyze_logs(
 
         if _RE_VULKAN.search(line) and len(vulkan_evidence) < _MAX_EVIDENCE_PER_RULE:
             vulkan_evidence.append(EvidenceLine(idx, line))
+
+        if _RE_VKD3D.search(line) and len(vkd3d_evidence) < _MAX_EVIDENCE_PER_RULE:
+            vkd3d_evidence.append(EvidenceLine(idx, line))
 
         if _RE_DISPLAY.search(line) and len(display_evidence) < _MAX_EVIDENCE_PER_RULE:
             display_evidence.append(EvidenceLine(idx, line))
@@ -215,6 +223,24 @@ def analyze_logs(
                 ],
                 evidence=vulkan_evidence,
                 tags=["vulkan", "turnip", "dxvk"],
+            )
+        )
+
+    # 3.5. Wine built-in vkd3d / D3D12 shader failure
+    if vkd3d_evidence:
+        diagnostics.append(
+            Diagnostic(
+                rule_id="vkd3d_d3d12_error",
+                severity="error",
+                category="vulkan",
+                title="Direct3D 12 / vkd3d 渲染初始化或着色器解析失败",
+                summary="检测到 Wine 内置 vkd3d 报错（常见于 `verb=wine` 直调未注入 vkd3d-proton，或 Godot 4.x / UE5 默认走 D3D12）。",
+                suggestions=[
+                    "若为 Godot 4.x 程序，优先追加启动参数 `--rendering-driver vulkan` 直接走原生 Turnip Vulkan。",
+                    "也可切换 `--verb run` / `waitforexitandrun` 由 Proton 自动部署 `vkd3d-proton`，或在应用支持时强制切换 DX11/Vulkan 渲染后端。",
+                ],
+                evidence=vkd3d_evidence,
+                tags=["d3d12", "vkd3d", "vulkan"],
             )
         )
 
