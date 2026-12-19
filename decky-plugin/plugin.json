@@ -1,0 +1,11 @@
+{
+  "name": "DroidDeck-PC-Bridge",
+  "author": "DroidDeck-PC-Bridge Contributors",
+  "flags": ["_root"],
+  "api_version": 1,
+  "publish": {
+    "tags": ["debugging", "proton", "developer", "lan"],
+    "description": "Control DroidDeck-PC-Bridge remote Proton/Wine debugging agent directly from Game Mode Quick Access Menu.",
+    "image": ""
+  }
+}

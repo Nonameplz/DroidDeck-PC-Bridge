@@ -241,12 +241,13 @@ flowchart LR
   - 完善 `--lan` 模式：Agent (`v0.2.0`) 绑定非回环地址时自动强制生成一次性 Bearer Token，探测并输出本机局域网 IP 与 PC 端一键 `ddbg connect http://<ip>:18080 --token <token>` 指引，并在 `/api/info` 回传 `lan_mode`/`lan_ips`/`wrappers`/`supports_tar_upload` 能力标志；同步新增 `POST /api/runs/kill-all` 与 `ddbg kill --all`。
   - 大型目录同步加速：Agent 新增流式安全解压接口 `POST /api/apps/{app}/upload-tar`（拒绝路径穿越、绝对路径与软硬链接）及 `POST /api/apps/{app}/import-tar`；PC 端实现零临时文件精确 `Content-Length` PAX tar 流式打包，支持 `ddbg push --transport auto|files|tar|adb`（`auto` 针对 `≥20` 文件或 `≥64MB` 自动切 `.tar` 流，`adb` 走 `adb push` 到 `/sdcard/Download/DroidDeck-Bridge/.staging` 再本地高速解包）。
   - 新增包装运行模式：Agent 自动探测容器内 `gamescope` 与 Steam Linux Runtime（`sniper`/`soldier`/`run.sh`），`POST /api/runs`、`ddbg run`、`ddbg batch` 与 MCP `ddbg_run` 统一支持 `--wrap direct|gamescope|steam-runtime` 与 `--wrap-arg`；补充 `tests/test_phase32.py` 端到端测试。
-- [ ] **3.3 Decky Loader 插件封装 (`decky-plugin/`)**
-  - 将 `dd_agent.py` 封装为标准 Decky 插件，在 DroidDeck Game Mode 侧边栏直接提供：
-    - 一键启动 / 停止联调服务
-    - USB 本地模式 / Wi-Fi 局域网模式切换（展示本机 IP 与当前 Token）
-    - 实时状态与活跃任务数显示
-    - 一键强杀全部测试残留 Wine/FEX 进程
+- [x] **3.3 Decky Loader 插件封装 (`decky-plugin/`)**
+  - 已将 `dd_agent.py` 封装为标准 Decky Loader (`api_version: 1`) 插件（`decky-plugin/main.py` + `src/index.tsx` + `rollup.config.js` + `scripts/build_package.py` + `docs/decky-plugin.md`），在 DroidDeck Game Mode 侧边栏直接提供：
+    - 一键启动 / 停止联调服务与随 Decky 自动启动开关
+    - USB 本地模式 / Wi-Fi 局域网模式无缝切换（实时展示本机 IP、Bearer Token 与 PC 端 `ddbg connect` 命令，支持热刷新 Token）
+    - 实时状态、活跃/累计任务数与可用 Proton / Wrapper 展示
+    - 一键强杀全部测试残留 Wine/FEX 进程（清理活跃任务 + 全部 Prefix `wineserver -k`）
+  - 已完成 TypeScript 校验、Rollup 打包（`dist/index.js`）与可安装 ZIP 构建脚本，并补充 `tests/test_decky_plugin.py` 端到端测试。
 
 **阶段交付标准**：一键批量跑完多类 `.exe` 并产出图文兼容性报告；在 Game Mode 下无需切换桌面模式即可通过 Decky 侧边栏开启 PC 联调。
 

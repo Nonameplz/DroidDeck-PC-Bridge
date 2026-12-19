@@ -355,17 +355,35 @@ def deploy(
                 push_file(adb_path, helper_sh, f"{remote_dir_clean}/{helper_name}", serial=dev.serial)
                 console.print(f"[green]Pushed[/green] {helper_sh} -> {remote_dir_clean}/{helper_name}")
 
+        repo_root = src.parent.parent
+        dd_scripts_dir = repo_root / "droiddeck"
+        if dd_scripts_dir.is_dir():
+            for asset in sorted(dd_scripts_dir.iterdir()):
+                if asset.is_file() and asset.suffix in (".sh", ".py", ".svg"):
+                    push_file(adb_path, asset, f"{remote_dir_clean}/{asset.name}", serial=dev.serial)
+                    console.print(f"[green]Pushed[/green] {asset} -> {remote_dir_clean}/{asset.name}")
+
+        decky_zip = repo_root / "decky-plugin" / "DroidDeck-PC-Bridge-decky.zip"
+        if decky_zip.is_file():
+            push_file(adb_path, decky_zip, f"{remote_dir_clean}/{decky_zip.name}", serial=dev.serial)
+            console.print(f"[green]Pushed[/green] {decky_zip} -> {remote_dir_clean}/{decky_zip.name}")
+
         # Map /sdcard/... -> ~/Storage/... for DroidDeck's /storage/emulated/0:/root/Storage bind
-        dd_path = remote_agent
-        if dd_path.startswith("/sdcard/"):
-            dd_path = "~/Storage/" + dd_path[len("/sdcard/"):]
-        elif dd_path.startswith("/storage/emulated/0/"):
-            dd_path = "~/Storage/" + dd_path[len("/storage/emulated/0/"):]
+        dd_dir = remote_dir_clean
+        if dd_dir.startswith("/sdcard/"):
+            dd_dir = "~/Storage/" + dd_dir[len("/sdcard/"):]
+        elif dd_dir.startswith("/storage/emulated/0/"):
+            dd_dir = "~/Storage/" + dd_dir[len("/storage/emulated/0/"):]
 
         console.print(
             Panel(
-                f"python3 {dd_path}",
-                title="Run in DroidDeck Desktop Mode Terminal",
+                f"安装桌面 App（一次即可，桌面出现「DroidDeck 联调助手」图标）:\n"
+                f"  bash {dd_dir}/install_desktop_app.sh\n\n"
+                f"直接运行桌面 App:\n"
+                f"  python3 {dd_dir}/dd_bridge_app.py\n\n"
+                f"纯终端 LAN 模式:\n"
+                f"  python3 {dd_dir}/dd_agent.py --lan",
+                title="Run in DroidDeck",
                 border_style="cyan",
             )
         )
