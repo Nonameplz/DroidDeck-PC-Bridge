@@ -10,10 +10,11 @@ import random
 import socket
 import struct
 import subprocess
-from typing import AsyncIterator
+from typing import AsyncIterator, Awaitable, Callable
 
 from ddbg.adb import AdbError, get_screen_size, push_file, remove_forward, screencap
 from ddbg.scrcpy import find_scrcpy_server
+from ddbg.uhid import ScrcpyUhidController
 
 # Binary WebSocket frame type prefixes (1 byte header)
 FRAME_H264_DELTA = 0x00
@@ -22,9 +23,23 @@ FRAME_H264_KEY = 0x02
 FRAME_PNG_SNAPSHOT = 0x10
 
 _REMOTE_SERVER_JAR = "/data/local/tmp/ddbg-scrcpy-server.jar"
-_FLAG_CONFIG = 1 << 63
-_FLAG_KEYFRAME = 1 << 62
+# scrcpy <= 4.x per-packet flags (64-bit pts_and_flags)
+_LEGACY_FLAG_CONFIG = 1 << 63
+_LEGACY_FLAG_KEYFRAME = 1 << 62
+# scrcpy >= 5.0 per-packet flags (MSB=1 is a 12-byte session packet with width/height)
+_V5_FLAG_SESSION_BYTE = 0x80
+_V5_FLAG_CONFIG = 1 << 62
+_V5_FLAG_KEYFRAME = 1 << 61
+_MAX_PACKET_SIZE = 16 * 1024 * 1024
 _PUSHED_CACHE: dict[str, int] = {}
+
+
+def _scrcpy_major_version(version: str) -> int:
+    head = version.strip().split(".", 1)[0]
+    try:
+        return int(head)
+    except ValueError:
+        return 0
 
 
 @dataclass
@@ -35,6 +50,7 @@ class StreamMeta:
     height: int
     scrcpy_version: str | None = None
     note: str | None = None
+    input_mode: str | None = None  # "uhid" | "adb"
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -45,6 +61,7 @@ class StreamMeta:
             "height": self.height,
             "scrcpy_version": self.scrcpy_version,
             "note": self.note,
+            "input_mode": self.input_mode,
         }
 
 
@@ -52,6 +69,15 @@ def _pick_free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return int(s.getsockname()[1])
+
+
+def _enable_tcp_nodelay(writer: asyncio.StreamWriter) -> None:
+    sock = writer.get_extra_info("socket")
+    if sock is not None:
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
 
 
 def _parse_png_size(data: bytes) -> tuple[int, int]:
@@ -64,7 +90,16 @@ def _parse_png_size(data: bytes) -> tuple[int, int]:
 def _ensure_server_pushed(adb_path: str, serial: str, server_jar: str) -> None:
     size = Path(server_jar).stat().st_size
     if _PUSHED_CACHE.get(serial) == size:
-        return
+        # Verify file still exists on device (guards against device reboot or /data/local/tmp cleanup)
+        chk = subprocess.run(
+            [adb_path, "-s", serial, "shell", f"stat -c %s {_REMOTE_SERVER_JAR} 2>/dev/null"],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        if chk.returncode == 0 and chk.stdout.strip() == str(size):
+            return
     push_file(adb_path, Path(server_jar), _REMOTE_SERVER_JAR, serial=serial)
     _PUSHED_CACHE[serial] = size
 
@@ -77,6 +112,73 @@ async def _read_exact_with_timeout(
     return await asyncio.wait_for(reader.readexactly(n), timeout=timeout)
 
 
+async def parse_scrcpy_stream(
+    reader: asyncio.StreamReader,
+    version: str,
+    *,
+    header_timeout: float = 5.0,
+) -> AsyncIterator[StreamMeta | bytes]:
+    """Parse a scrcpy video stream (supports both scrcpy <= 4.x and scrcpy >= 5.0 protocols)."""
+    is_v5 = _scrcpy_major_version(version) >= 5
+    if is_v5:
+        # scrcpy >= 5.0: 4B codec_id, followed by 12B session packets (MSB=1) and 12B media headers (MSB=0)
+        codec_bytes = await _read_exact_with_timeout(reader, 4, timeout=header_timeout)
+        codec_tag = codec_bytes.decode("ascii", errors="replace")
+        if codec_tag.lower() != "h264":
+            raise RuntimeError(f"Unexpected scrcpy codec: {codec_tag!r} (expected h264)")
+        flag_config = _V5_FLAG_CONFIG
+        flag_keyframe = _V5_FLAG_KEYFRAME
+    else:
+        # scrcpy <= 4.x: 12B header (4B codec_id, 4B width, 4B height)
+        codec_meta = await _read_exact_with_timeout(reader, 12, timeout=header_timeout)
+        codec_id, width, height = struct.unpack(">III", codec_meta)
+        codec_tag = codec_id.to_bytes(4, "big", signed=False).decode("ascii", errors="replace")
+        if codec_tag.lower() != "h264":
+            raise RuntimeError(f"Unexpected scrcpy codec: {codec_tag!r} (expected h264)")
+        yield StreamMeta(
+            mode="h264",
+            codec="h264",
+            width=width,
+            height=height,
+            scrcpy_version=version,
+        )
+        flag_config = _LEGACY_FLAG_CONFIG
+        flag_keyframe = _LEGACY_FLAG_KEYFRAME
+
+    got_first_meta = not is_v5
+    while True:
+        if not got_first_meta:
+            header = await _read_exact_with_timeout(reader, 12, timeout=header_timeout)
+        else:
+            header = await reader.readexactly(12)
+
+        if is_v5 and (header[0] & _V5_FLAG_SESSION_BYTE):
+            _, width, height = struct.unpack(">III", header)
+            got_first_meta = True
+            yield StreamMeta(
+                mode="h264",
+                codec="h264",
+                width=width,
+                height=height,
+                scrcpy_version=version,
+            )
+            continue
+
+        pts_and_flags, packet_size = struct.unpack(">QI", header)
+        if packet_size == 0:
+            continue
+        if packet_size > _MAX_PACKET_SIZE:
+            raise RuntimeError(f"scrcpy stream protocol desync (invalid packet size: {packet_size})")
+        payload = await reader.readexactly(packet_size)
+        if pts_and_flags & flag_config:
+            flag = FRAME_H264_CONFIG
+        elif pts_and_flags & flag_keyframe:
+            flag = FRAME_H264_KEY
+        else:
+            flag = FRAME_H264_DELTA
+        yield bytes((flag,)) + payload
+
+
 async def stream_scrcpy_h264(
     adb_path: str,
     serial: str,
@@ -85,6 +187,8 @@ async def stream_scrcpy_h264(
     max_size: int = 1280,
     max_fps: int = 30,
     bit_rate: int = 4_000_000,
+    enable_control: bool = False,
+    on_controller: Callable[[ScrcpyUhidController], Awaitable[None]] | None = None,
 ) -> AsyncIterator[StreamMeta | bytes]:
     """Start scrcpy-server on the Android device and yield StreamMeta + framed H.264 packets."""
     server_jar, version = await asyncio.to_thread(find_scrcpy_server, scrcpy_path)
@@ -111,14 +215,18 @@ async def stream_scrcpy_h264(
     if fwd_proc.returncode != 0:
         raise RuntimeError(f"adb forward for scrcpy failed: {fwd_err.decode('utf-8', 'replace').strip()}")
 
+    is_v5 = _scrcpy_major_version(version) >= 5
+    meta_opt = "send_stream_meta=true" if is_v5 else "send_codec_meta=true"
+    ctrl_opt = "control=true" if enable_control else "control=false"
     server_args = (
         f"CLASSPATH={_REMOTE_SERVER_JAR} app_process / com.genymobile.scrcpy.Server {version} "
-        f"scid={scid:x} log_level=warn tunnel_forward=true "
-        f"video=true audio=false control=false video_codec=h264 "
+        f"scid={scid:x} log_level=warn tunnel_forward=true cleanup=false "
+        f"video=true audio=false {ctrl_opt} video_codec=h264 "
+        f"video_codec_options=low-latency=1,i-frame-interval=2 "
         f"max_size={max(320, min(max_size, 2560))} "
         f"max_fps={max(5, min(max_fps, 60))} "
         f"video_bit_rate={max(500_000, min(bit_rate, 16_000_000))} "
-        f"send_device_meta=false send_codec_meta=true send_frame_meta=true send_dummy_byte=true"
+        f"send_device_meta=false {meta_opt} send_frame_meta=true send_dummy_byte=true"
     )
     proc_kwargs: dict[str, object] = {
         "stdout": asyncio.subprocess.PIPE,
@@ -138,11 +246,14 @@ async def stream_scrcpy_h264(
 
     reader: asyncio.StreamReader | None = None
     writer: asyncio.StreamWriter | None = None
+    controller: ScrcpyUhidController | None = None
+    yielded_any = False
     try:
-        # Wait for scrcpy-server to accept and write dummy byte
+        # Wait for scrcpy-server to accept video socket and write dummy byte
         last_err: Exception | None = None
         for _ in range(40):
             if proc.returncode is not None:
+                _PUSHED_CACHE.pop(serial, None)
                 out_b, err_b = await proc.communicate()
                 msg = (err_b or out_b).decode("utf-8", errors="replace").strip()
                 raise RuntimeError(f"scrcpy-server exited early ({proc.returncode}): {msg}")
@@ -167,38 +278,30 @@ async def stream_scrcpy_h264(
         if reader is None:
             raise RuntimeError(f"Timed out waiting for scrcpy-server stream: {last_err}")
 
-        # Codec metadata: 4B codec_id, 4B width, 4B height
-        codec_meta = await _read_exact_with_timeout(reader, 12, timeout=5.0)
-        codec_id, width, height = struct.unpack(">III", codec_meta)
-        codec_tag = codec_id.to_bytes(4, "big", signed=False).decode("ascii", errors="replace")
-        if codec_tag.lower() != "h264":
-            raise RuntimeError(f"Unexpected scrcpy codec: {codec_tag!r} (expected h264)")
+        assert writer is not None
+        _enable_tcp_nodelay(writer)
 
-        yield StreamMeta(
-            mode="h264",
-            codec="h264",
-            width=width,
-            height=height,
-            scrcpy_version=version,
-        )
+        # Open secondary control socket (no dummy byte) and register UHID virtual input devices
+        if enable_control:
+            ctrl_r, ctrl_w = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", local_port), timeout=3.0)
+            _enable_tcp_nodelay(ctrl_w)
+            controller = ScrcpyUhidController(ctrl_r, ctrl_w)
+            await controller.setup()
+            if on_controller is not None:
+                await on_controller(controller)
 
-        # Frame loop: 8B pts_and_flags + 4B packet_size + payload
-        while True:
-            header = await reader.readexactly(12)
-            pts_and_flags, packet_size = struct.unpack(">QI", header)
-            if packet_size <= 0 or packet_size > 16 * 1024 * 1024:
-                continue
-            payload = await reader.readexactly(packet_size)
-            if pts_and_flags & _FLAG_CONFIG:
-                flag = FRAME_H264_CONFIG
-            elif pts_and_flags & _FLAG_KEYFRAME:
-                flag = FRAME_H264_KEY
-            else:
-                flag = FRAME_H264_DELTA
-            yield bytes((flag,)) + payload
-    except (asyncio.IncompleteReadError, ConnectionResetError):
+        async for item in parse_scrcpy_stream(reader, version):
+            yielded_any = True
+            if isinstance(item, StreamMeta) and controller is not None:
+                item.input_mode = "uhid"
+            yield item
+    except (asyncio.IncompleteReadError, ConnectionResetError) as exc:
+        if not yielded_any:
+            raise RuntimeError(f"scrcpy-server stream closed before first frame: {exc}") from exc
         return
     finally:
+        if controller is not None:
+            await controller.close()
         if writer is not None:
             writer.close()
             try:

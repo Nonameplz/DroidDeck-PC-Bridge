@@ -29,8 +29,10 @@ from ddbg.adb import (
     AdbError,
     AdbInputSession,
     adb_connect,
+    check_input_permission,
     ensure_forward,
     find_adb,
+    get_display_rotation,
     get_screen_size,
     list_devices,
     pick_device,
@@ -41,9 +43,10 @@ from ddbg.config import DdbgConfig
 from ddbg.presets import list_presets
 from ddbg.remote import StreamMeta, stream_screencap_snapshots, stream_scrcpy_h264
 from ddbg.scrcpy import ScrcpyManager, find_scrcpy_server
+from ddbg.uhid import ScrcpyUhidController
 
 DEFAULT_STATIC_DIR = Path(__file__).resolve().parent / "static"
-_APP_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_APP_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 
 class AnalyzeRequest(BaseModel):
@@ -130,6 +133,8 @@ def create_app(
     }
     resolved_static = (static_dir or DEFAULT_STATIC_DIR).resolve()
     scrcpy_mgr = ScrcpyManager(active_cfg.scrcpy_path)
+    remote_stream_lock = asyncio.Lock()
+    active_remote_tasks: list[asyncio.Task[object]] = []
 
     def _current_url() -> str:
         return str(conn_state["agent_url"])
@@ -535,6 +540,8 @@ def create_app(
 
         serial = dev.serial
         input_session = AdbInputSession(adb_path, serial=serial)
+        uhid_ctrl: list[ScrcpyUhidController | None] = [None]
+        adb_input_warned: list[bool] = [False]
         phys_size: list[int] = [0, 0]
         video_size: list[int] = [0, 0]
         try:
@@ -560,30 +567,103 @@ def create_app(
             py = max(0, min(h - 1, int(round(ny * h))))
             return (px, py)
 
+        async def _warn_adb_permission_once() -> None:
+            if adb_input_warned[0]:
+                return
+            adb_input_warned[0] = True
+            ok, reason = await asyncio.to_thread(check_input_permission, adb_path, serial)
+            if not ok and reason:
+                await websocket.send_json({"type": "input_warning", "message": reason})
+
         async def _recv_controls() -> None:
             while True:
                 msg = await websocket.receive_json()
                 if not isinstance(msg, dict):
                     continue
                 kind = str(msg.get("type") or "").lower()
+                ctrl = uhid_ctrl[0]
+                use_uhid = ctrl is not None and ctrl.is_open
                 try:
-                    if kind == "tap":
-                        px, py = _norm_to_px(float(msg["x"]), float(msg["y"]))
-                        await asyncio.to_thread(input_session.tap, px, py)
-                    elif kind == "swipe":
-                        px1, py1 = _norm_to_px(float(msg["x1"]), float(msg["y1"]))
-                        px2, py2 = _norm_to_px(float(msg["x2"]), float(msg["y2"]))
-                        dur = int(msg.get("duration_ms") or 180)
-                        await asyncio.to_thread(input_session.swipe, px1, py1, px2, py2, dur)
-                    elif kind == "text":
-                        await asyncio.to_thread(input_session.text, str(msg.get("text") or ""))
-                    elif kind == "key":
-                        raw_key = str(msg.get("keycode") or "").strip()
-                        kc = _WS_KEY_SHORTCUTS.get(raw_key.lower(), raw_key)
-                        if kc:
-                            await asyncio.to_thread(input_session.keyevent, kc)
-                except (ValueError, KeyError, AdbError) as exc:
+                    if use_uhid:
+                        assert ctrl is not None
+                        if kind == "pointer_down":
+                            await ctrl.pointer_down(
+                                float(msg["x"]),
+                                float(msg["y"]),
+                                button=int(msg.get("button") or 0),
+                            )
+                        elif kind == "pointer_move":
+                            await ctrl.pointer_move(
+                                float(msg["x"]),
+                                float(msg["y"]),
+                                pressed=bool(msg.get("pressed", True)),
+                            )
+                        elif kind == "pointer_up":
+                            await ctrl.pointer_up(float(msg["x"]), float(msg["y"]))
+                        elif kind == "pointer_leave":
+                            await ctrl.pointer_leave()
+                        elif kind == "wheel":
+                            await ctrl.scroll(int(msg.get("dy") or 0))
+                        elif kind == "key_down":
+                            await ctrl.key_down(str(msg.get("code") or ""))
+                        elif kind == "key_up":
+                            await ctrl.key_up(str(msg.get("code") or ""))
+                        elif kind == "release_all":
+                            await ctrl.release_all_keys()
+                        elif kind == "tap":
+                            await ctrl.tap(float(msg["x"]), float(msg["y"]))
+                        elif kind == "swipe":
+                            await ctrl.swipe(
+                                float(msg["x1"]),
+                                float(msg["y1"]),
+                                float(msg["x2"]),
+                                float(msg["y2"]),
+                                duration_ms=int(msg.get("duration_ms") or 180),
+                            )
+                        elif kind == "text":
+                            await ctrl.type_text(str(msg.get("text") or ""))
+                        elif kind == "key":
+                            raw_key = str(msg.get("keycode") or "").strip()
+                            if raw_key and not await ctrl.nav_key(raw_key):
+                                await _warn_adb_permission_once()
+                                kc = _WS_KEY_SHORTCUTS.get(raw_key.lower(), raw_key)
+                                await asyncio.to_thread(input_session.keyevent, kc)
+                    else:
+                        if kind == "tap":
+                            await _warn_adb_permission_once()
+                            px, py = _norm_to_px(float(msg["x"]), float(msg["y"]))
+                            await asyncio.to_thread(input_session.tap, px, py)
+                        elif kind == "swipe":
+                            await _warn_adb_permission_once()
+                            px1, py1 = _norm_to_px(float(msg["x1"]), float(msg["y1"]))
+                            px2, py2 = _norm_to_px(float(msg["x2"]), float(msg["y2"]))
+                            dur = int(msg.get("duration_ms") or 180)
+                            await asyncio.to_thread(input_session.swipe, px1, py1, px2, py2, dur)
+                        elif kind == "text":
+                            await _warn_adb_permission_once()
+                            await asyncio.to_thread(input_session.text, str(msg.get("text") or ""))
+                        elif kind == "key":
+                            await _warn_adb_permission_once()
+                            raw_key = str(msg.get("keycode") or "").strip()
+                            kc = _WS_KEY_SHORTCUTS.get(raw_key.lower(), raw_key)
+                            if kc:
+                                await asyncio.to_thread(input_session.keyevent, kc)
+                except (ValueError, KeyError, AdbError, RuntimeError) as exc:
                     await websocket.send_json({"type": "warn", "message": str(exc)})
+
+        async def _sync_uhid_rotation() -> None:
+            ctrl = uhid_ctrl[0]
+            if ctrl is None:
+                return
+            try:
+                rot = await asyncio.to_thread(get_display_rotation, adb_path, serial)
+                ctrl.set_rotation(rot)
+            except Exception:
+                pass
+
+        async def _on_controller(ctrl: ScrcpyUhidController) -> None:
+            uhid_ctrl[0] = ctrl
+            await _sync_uhid_rotation()
 
         async def _send_video() -> None:
             req_mode = mode.lower()
@@ -597,50 +677,70 @@ def create_app(
                         max_size=max_size,
                         max_fps=max_fps,
                         bit_rate=bit_rate,
+                        enable_control=True,
+                        on_controller=_on_controller,
                     ):
                         if isinstance(item, StreamMeta):
                             video_size[0], video_size[1] = item.width, item.height
+                            await _sync_uhid_rotation()
                             await websocket.send_json(item.to_dict())
                         else:
                             await websocket.send_bytes(item)
                     return
                 except Exception as exc:
+                    uhid_ctrl[0] = None
                     if req_mode == "h264":
                         await websocket.send_json({"type": "error", "message": f"scrcpy H.264 failed: {exc}"})
                         return
                     fallback_note = f"H.264 不可用，已自动降级为快照流：{exc}"
 
+            # Snapshot mode uses ADB shell input; proactively check INJECT_EVENTS permission
+            await _warn_adb_permission_once()
             async for item in stream_screencap_snapshots(adb_path, serial, fps=snap_fps, note=fallback_note):
                 if isinstance(item, StreamMeta):
+                    item.input_mode = "adb"
                     video_size[0], video_size[1] = item.width, item.height
                     await websocket.send_json(item.to_dict())
                 else:
                     await websocket.send_bytes(item)
 
-        send_task = asyncio.create_task(_send_video())
-        recv_task = asyncio.create_task(_recv_controls())
-        try:
-            done, pending = await asyncio.wait(
-                {send_task, recv_task},
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            for t in pending:
-                t.cancel()
-            for t in done:
-                exc = t.exception()
-                if exc and not isinstance(exc, (WebSocketDisconnect, asyncio.CancelledError)):
-                    try:
-                        await websocket.send_json({"type": "error", "message": str(exc)})
-                    except Exception:
-                        pass
-        finally:
-            send_task.cancel()
-            recv_task.cancel()
-            input_session.close()
+        # If a previous remote WS session is still shutting down (e.g. quality switch),
+        # cancel it and wait until its scrcpy-server + UHID devices are cleanly destroyed.
+        for prev in list(active_remote_tasks):
+            if not prev.done():
+                prev.cancel()
+
+        async with remote_stream_lock:
+            send_task = asyncio.create_task(_send_video())
+            recv_task = asyncio.create_task(_recv_controls())
+            active_remote_tasks[:] = [send_task, recv_task]
             try:
-                await websocket.close()
-            except Exception:
-                pass
+                done, pending = await asyncio.wait(
+                    {send_task, recv_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for t in pending:
+                    t.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+                for t in done:
+                    if t.cancelled():
+                        continue
+                    exc = t.exception()
+                    if exc and not isinstance(exc, (WebSocketDisconnect, asyncio.CancelledError)):
+                        try:
+                            await websocket.send_json({"type": "error", "message": str(exc)})
+                        except Exception:
+                            pass
+            finally:
+                send_task.cancel()
+                recv_task.cancel()
+                await asyncio.gather(send_task, recv_task, return_exceptions=True)
+                active_remote_tasks.clear()
+                input_session.close()
+                try:
+                    await websocket.close()
+                except Exception:
+                    pass
 
     @api.api_route("/api/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
     async def proxy_agent_api(path: str, request: Request) -> Response:

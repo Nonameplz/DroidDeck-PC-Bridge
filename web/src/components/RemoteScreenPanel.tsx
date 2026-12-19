@@ -12,7 +12,7 @@ const QUALITY_CONFIG: Record<
   { label: string; mode: "auto" | "snapshot"; maxSize: number; maxFps: number; bitRate: number; snapFps: number }
 > = {
   fast: { label: "流畅 960p/30", mode: "auto", maxSize: 960, maxFps: 30, bitRate: 2_500_000, snapFps: 4 },
-  balanced: { label: "均衡 1280p/30", mode: "auto", maxSize: 1280, maxFps: 30, bitRate: 4_000_000, snapFps: 3 },
+  balanced: { label: "均衡 1280p/60", mode: "auto", maxSize: 1280, maxFps: 60, bitRate: 6_000_000, snapFps: 3 },
   sharp: { label: "高清 1600p/60", mode: "auto", maxSize: 1600, maxFps: 60, bitRate: 8_000_000, snapFps: 3 },
   snapshot: { label: "兼容快照流", mode: "snapshot", maxSize: 1280, maxFps: 10, bitRate: 1_000_000, snapFps: 3 },
 };
@@ -73,6 +73,8 @@ export function RemoteScreenPanel({ adbFound, hasDevice, compact = false }: Remo
   const [connected, setConnected] = useState(false);
   const [connecting, setConnecting] = useState(false);
   const [activeMode, setActiveMode] = useState<"h264" | "snapshot" | null>(null);
+  const [inputMode, setInputMode] = useState<"uhid" | "adb" | null>(null);
+  const [inputWarning, setInputWarning] = useState<string | null>(null);
   const [resolution, setResolution] = useState<string>("-");
   const [statusText, setStatusText] = useState("点击「连接画面」在浏览器内实时查看并操控真机。");
   const [fps, setFps] = useState(0);
@@ -80,18 +82,36 @@ export function RemoteScreenPanel({ adbFound, hasDevice, compact = false }: Remo
   const [textInput, setTextInput] = useState("");
   const [focused, setFocused] = useState(false);
 
+  const stageRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const ctxRef = useRef<CanvasRenderingContext2D | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const decoderRef = useRef<VideoDecoder | null>(null);
+  const pendingFrameRef = useRef<VideoFrame | null>(null);
+  const rafIdRef = useRef<number | null>(null);
   const configBufRef = useRef<Uint8Array | null>(null);
   const waitingKeyRef = useRef(true);
   const frameCountRef = useRef(0);
   const tsRef = useRef(0);
   const snapUrlRef = useRef<string | null>(null);
-  const pointerDownRef = useRef<{ x: number; y: number; t: number } | null>(null);
+  const inputModeRef = useRef<"uhid" | "adb" | null>(null);
+  const lastHoverTRef = useRef(0);
+  const pointerDownRef = useRef<{ x: number; y: number; t: number; button: number; lastMoveT: number } | null>(null);
 
   const cleanupDecoder = useCallback(() => {
+    if (rafIdRef.current !== null) {
+      window.cancelAnimationFrame(rafIdRef.current);
+      rafIdRef.current = null;
+    }
+    if (pendingFrameRef.current) {
+      try {
+        pendingFrameRef.current.close();
+      } catch {
+        // ignore
+      }
+      pendingFrameRef.current = null;
+    }
     const dec = decoderRef.current;
     decoderRef.current = null;
     configBufRef.current = null;
@@ -119,9 +139,13 @@ export function RemoteScreenPanel({ adbFound, hasDevice, compact = false }: Remo
       }
     }
     cleanupDecoder();
+    inputModeRef.current = null;
+    pointerDownRef.current = null;
     setConnected(false);
     setConnecting(false);
     setActiveMode(null);
+    setInputMode(null);
+    setInputWarning(null);
     setFps(0);
   }, [cleanupDecoder]);
 
@@ -177,13 +201,21 @@ export function RemoteScreenPanel({ adbFound, hasDevice, compact = false }: Remo
             const msg = JSON.parse(ev.data);
             if (msg.type === "meta") {
               setActiveMode(msg.mode === "h264" ? "h264" : "snapshot");
+              const nextInput: "uhid" | "adb" = msg.input_mode === "uhid" ? "uhid" : "adb";
+              inputModeRef.current = nextInput;
+              setInputMode(nextInput);
+              if (nextInput === "uhid") setInputWarning(null);
               setResolution(`${msg.width}×${msg.height}`);
               if (canvasRef.current && msg.width > 0 && msg.height > 0) {
                 canvasRef.current.width = msg.width;
                 canvasRef.current.height = msg.height;
+                ctxRef.current = null;
               }
               const extra = msg.note ? ` · ${msg.note}` : msg.scrcpy_version ? ` · scrcpy ${msg.scrcpy_version}` : "";
-              setStatusText(`${msg.mode === "h264" ? "H.264 硬件编码流" : "PNG 快照流"}${extra}`);
+              const ctrlLabel = nextInput === "uhid" ? " · UHID 键鼠直连" : " · ADB 输入";
+              setStatusText(`${msg.mode === "h264" ? "H.264 硬件编码流" : "PNG 快照流"}${extra}${ctrlLabel}`);
+            } else if (msg.type === "input_warning") {
+              setInputWarning(String(msg.message || ""));
             } else if (msg.type === "error") {
               setStatusText(`错误：${msg.message}`);
             } else if (msg.type === "warn") {
@@ -220,25 +252,51 @@ export function RemoteScreenPanel({ adbFound, hasDevice, compact = false }: Remo
           try {
             const dec = new VideoDecoder({
               output: (frame: VideoFrame) => {
-                const canvas = canvasRef.current;
-                if (canvas) {
-                  if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
-                    canvas.width = frame.displayWidth;
-                    canvas.height = frame.displayHeight;
-                    setResolution(`${frame.displayWidth}×${frame.displayHeight}`);
+                // Coalesce bursts to latest decoded frame and paint once per display vsync
+                if (pendingFrameRef.current) {
+                  try {
+                    pendingFrameRef.current.close();
+                  } catch {
+                    // ignore
                   }
-                  const ctx = canvas.getContext("2d");
-                  if (ctx) ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
                 }
-                frame.close();
-                frameCountRef.current += 1;
+                pendingFrameRef.current = frame;
+                if (rafIdRef.current === null) {
+                  rafIdRef.current = window.requestAnimationFrame(() => {
+                    rafIdRef.current = null;
+                    const f = pendingFrameRef.current;
+                    pendingFrameRef.current = null;
+                    if (!f) return;
+                    const canvas = canvasRef.current;
+                    if (canvas) {
+                      if (canvas.width !== f.displayWidth || canvas.height !== f.displayHeight) {
+                        canvas.width = f.displayWidth;
+                        canvas.height = f.displayHeight;
+                        ctxRef.current = null;
+                        setResolution(`${f.displayWidth}×${f.displayHeight}`);
+                      }
+                      if (!ctxRef.current) {
+                        ctxRef.current = canvas.getContext("2d", { alpha: false, desynchronized: true });
+                      }
+                      if (ctxRef.current) {
+                        ctxRef.current.drawImage(f, 0, 0, canvas.width, canvas.height);
+                      }
+                    }
+                    f.close();
+                    frameCountRef.current += 1;
+                  });
+                }
               },
               error: (err: DOMException) => {
                 setStatusText(`H.264 解码失败（${err.message}），正在自动降级为快照流...`);
                 connect(qKey, true);
               },
             });
-            dec.configure({ codec, optimizeForLatency: true });
+            dec.configure({
+              codec,
+              optimizeForLatency: true,
+              hardwareAcceleration: "prefer-hardware",
+            });
             decoderRef.current = dec;
           } catch (err) {
             setStatusText(`WebCodecs 初始化失败（${String(err)}），正在降级为快照流...`);
@@ -282,9 +340,12 @@ export function RemoteScreenPanel({ adbFound, hasDevice, compact = false }: Remo
 
       ws.onclose = () => {
         cleanupDecoder();
+        inputModeRef.current = null;
+        pointerDownRef.current = null;
         setConnected(false);
         setConnecting(false);
         setActiveMode(null);
+        setInputMode(null);
         setFps(0);
       };
     },
@@ -304,17 +365,88 @@ export function RemoteScreenPanel({ adbFound, hasDevice, compact = false }: Remo
   }, [disconnect]);
 
   const getNormalizedCoords = (e: React.PointerEvent<HTMLElement>) => {
-    const rect = e.currentTarget.getBoundingClientRect();
-    const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
-    const y = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
+    const el = e.currentTarget;
+    const rect = el.getBoundingClientRect();
+    let contentW = rect.width;
+    let contentH = rect.height;
+    let offsetX = 0;
+    let offsetY = 0;
+
+    // Account for `object-fit: contain` letterboxing if intrinsic ratio differs from element box
+    let intrinsicW = 0;
+    let intrinsicH = 0;
+    if (el instanceof HTMLCanvasElement) {
+      intrinsicW = el.width;
+      intrinsicH = el.height;
+    } else if (el instanceof HTMLImageElement) {
+      intrinsicW = el.naturalWidth;
+      intrinsicH = el.naturalHeight;
+    }
+    if (intrinsicW > 0 && intrinsicH > 0 && rect.width > 0 && rect.height > 0) {
+      const boxRatio = rect.width / rect.height;
+      const mediaRatio = intrinsicW / intrinsicH;
+      if (Math.abs(boxRatio - mediaRatio) > 0.002) {
+        if (mediaRatio > boxRatio) {
+          contentW = rect.width;
+          contentH = rect.width / mediaRatio;
+          offsetY = (rect.height - contentH) / 2;
+        } else {
+          contentH = rect.height;
+          contentW = rect.height * mediaRatio;
+          offsetX = (rect.width - contentW) / 2;
+        }
+      }
+    }
+
+    const x = Math.max(0, Math.min(1, (e.clientX - rect.left - offsetX) / Math.max(1, contentW)));
+    const y = Math.max(0, Math.min(1, (e.clientY - rect.top - offsetY) / Math.max(1, contentH)));
     return { x, y };
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLElement>) => {
-    if (!connected || e.button !== 0) return;
-    e.currentTarget.setPointerCapture?.(e.pointerId);
+    if (!connected) return;
+    if (e.button !== 0 && e.button !== 2) return;
+    stageRef.current?.focus({ preventScroll: true });
     const { x, y } = getNormalizedCoords(e);
-    pointerDownRef.current = { x, y, t: performance.now() };
+    const now = performance.now();
+    if (inputModeRef.current === "uhid") {
+      if (e.button === 0) {
+        e.currentTarget.setPointerCapture?.(e.pointerId);
+        pointerDownRef.current = { x, y, t: now, button: 0, lastMoveT: now };
+      }
+      sendControl({ type: "pointer_down", x, y, button: e.button });
+      return;
+    }
+    if (e.button !== 0) return;
+    e.currentTarget.setPointerCapture?.(e.pointerId);
+    pointerDownRef.current = { x, y, t: now, button: 0, lastMoveT: now };
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLElement>) => {
+    if (!connected || inputModeRef.current !== "uhid") return;
+    const ws = wsRef.current;
+    const start = pointerDownRef.current;
+    const now = performance.now();
+    if (start && start.button === 0) {
+      if (now - start.lastMoveT < 14) return;
+      if (ws && ws.bufferedAmount > 65536) return;
+      start.lastMoveT = now;
+      const { x, y } = getNormalizedCoords(e);
+      sendControl({ type: "pointer_move", x, y, pressed: true });
+      return;
+    }
+    // Live hover cursor sync (keeps DroidDeck/Android pointer aligned 1:1 with PC cursor)
+    if (now - lastHoverTRef.current < 24) return;
+    if (ws && ws.bufferedAmount > 32768) return;
+    lastHoverTRef.current = now;
+    const { x, y } = getNormalizedCoords(e);
+    sendControl({ type: "pointer_move", x, y, pressed: false });
+  };
+
+  const handlePointerLeave = () => {
+    if (!connected || inputModeRef.current !== "uhid") return;
+    if (pointerDownRef.current) return;
+    sendControl({ type: "pointer_leave" });
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLElement>) => {
@@ -322,6 +454,10 @@ export function RemoteScreenPanel({ adbFound, hasDevice, compact = false }: Remo
     pointerDownRef.current = null;
     if (!connected || !start) return;
     const end = getNormalizedCoords(e);
+    if (inputModeRef.current === "uhid") {
+      sendControl({ type: "pointer_up", x: end.x, y: end.y });
+      return;
+    }
     const dist = Math.hypot(end.x - start.x, end.y - start.y);
     const dt = Math.round(performance.now() - start.t);
     if (dist < 0.012) {
@@ -338,8 +474,24 @@ export function RemoteScreenPanel({ adbFound, hasDevice, compact = false }: Remo
     }
   };
 
+  const handleWheel = (e: React.WheelEvent<HTMLElement>) => {
+    if (!connected || inputModeRef.current !== "uhid") return;
+    if (Math.abs(e.deltaY) < 1) return;
+    const raw = Math.round(-e.deltaY / 40);
+    const dy = raw === 0 ? (e.deltaY < 0 ? 1 : -1) : Math.max(-6, Math.min(6, raw));
+    sendControl({ type: "wheel", dy });
+  };
+
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (!connected || !focused) return;
+    if ((e.target as HTMLElement | null)?.tagName === "INPUT") return;
+    if (inputModeRef.current === "uhid") {
+      e.preventDefault();
+      if (!e.repeat) {
+        sendControl({ type: "key_down", code: e.code });
+      }
+      return;
+    }
     const mapped = SPECIAL_KEY_MAP[e.key];
     if (mapped) {
       e.preventDefault();
@@ -351,6 +503,13 @@ export function RemoteScreenPanel({ adbFound, hasDevice, compact = false }: Remo
         sendControl({ type: "text", text: e.key });
       }
     }
+  };
+
+  const handleKeyUp = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (!connected || inputModeRef.current !== "uhid") return;
+    if ((e.target as HTMLElement | null)?.tagName === "INPUT") return;
+    e.preventDefault();
+    sendControl({ type: "key_up", code: e.code });
   };
 
   const handleSendText = () => {
@@ -393,7 +552,9 @@ export function RemoteScreenPanel({ adbFound, hasDevice, compact = false }: Remo
             ))}
           </select>
           <span className="muted-inline mono">
-            {connected ? `${resolution} · ${fps} fps` : ""}
+            {connected
+              ? `${resolution} · ${activeMode === "h264" && fps === 0 ? "静止 (H.264)" : `${fps} fps`}`
+              : ""}
           </span>
         </div>
 
@@ -436,13 +597,34 @@ export function RemoteScreenPanel({ adbFound, hasDevice, compact = false }: Remo
         )}
       </div>
 
+      {inputWarning && (
+        <div className="remote-warning-banner row justify-between gap-sm">
+          <span>⚠ {inputWarning}</span>
+          <button className="btn btn-xs btn-secondary" onClick={() => setInputWarning(null)}>
+            关闭
+          </button>
+        </div>
+      )}
+
       <div
+        ref={stageRef}
         className={`remote-stage ${focused ? "remote-stage-focused" : ""}`}
         tabIndex={0}
         onFocus={() => setFocused(true)}
-        onBlur={() => setFocused(false)}
+        onBlur={() => {
+          setFocused(false);
+          if (inputModeRef.current === "uhid") {
+            sendControl({ type: "release_all" });
+          }
+        }}
         onKeyDown={handleKeyDown}
-        title="点击画面即可操控与捕获键盘（支持方向键、Enter、Esc、Backspace 与 ASCII 输入）"
+        onKeyUp={handleKeyUp}
+        onContextMenu={(e) => e.preventDefault()}
+        title={
+          inputMode === "uhid"
+            ? "点击画面即可实时操控：左键点击/拖拽、右键返回、滚轮滚动、全键盘按下/长按（UHID 低延迟免权限）"
+            : "点击画面即可操控与捕获键盘（支持方向键、Enter、Esc、Backspace 与 ASCII 输入）"
+        }
       >
         {activeMode === "snapshot" && snapshotSrc ? (
           <img
@@ -452,14 +634,21 @@ export function RemoteScreenPanel({ adbFound, hasDevice, compact = false }: Remo
             alt="Remote screen"
             draggable={false}
             onPointerDown={handlePointerDown}
+            onPointerMove={handlePointerMove}
             onPointerUp={handlePointerUp}
+            onPointerCancel={handlePointerUp}
+            onWheel={handleWheel}
           />
         ) : (
           <canvas
             ref={canvasRef}
             className={`remote-surface ${connected && activeMode === "h264" ? "" : "hidden"}`}
             onPointerDown={handlePointerDown}
+            onPointerMove={handlePointerMove}
             onPointerUp={handlePointerUp}
+            onPointerCancel={handlePointerUp}
+            onPointerLeave={handlePointerLeave}
+            onWheel={handleWheel}
           />
         )}
 

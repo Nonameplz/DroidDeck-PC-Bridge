@@ -197,11 +197,35 @@ flowchart LR
   - 暴露完整“手、眼、耳”工具集：`ddbg_status`、`ddbg_presets`、`ddbg_list_apps`、`ddbg_push`、`ddbg_run`（支持 `wait=True` 自动汇总退出码/日志尾部/归因结果，或 `wait=False` 异步返回 `run_id` 供 GUI 截屏交互）、`ddbg_kill`、`ddbg_list_runs`、`ddbg_get_logs`、`ddbg_analyze`、`ddbg_logcat`、`ddbg_screenshot`（返回原生 MCP PNG 图像）、`ddbg_input`（点击/滑动/输入/按键）、`ddbg_prefix_manage`。
   - 补充 `docs/mcp-setup.md`（含 Antigravity / Claude Code / Cursor 接入配置示例与安全开关说明）与 `tests/test_mcp.py`。
 - [x] **2.5.3 局域网 Web 内嵌远程操控 (`remote.py` + `RemoteScreenPanel.tsx`)**
-  - 后端 `pc/src/ddbg/remote.py`：复用本机 `scrcpy-server`（自动探测路径与版本），通过 `adb push` + `adb forward` 启动 Android `MediaCodec` H.264 硬件编码视频流（`send_codec_meta=true send_frame_meta=true`，无音频/低延迟），经 `WS /local/remote/ws` 将配置帧与关键/普通帧二元推送给浏览器，并接收 JSON 控制指令转发给持久化输入通道。
-  - 兼容兜底：自动支持 `screencap` 快照帧流模式（当 `scrcpy-server` 不可用或局域网非 HTTPS 浏览器不支持 WebCodecs 时一键/自动降级，保证任何浏览器都能画面预览与点击操控）。
-  - 前端 `RemoteScreenPanel.tsx`：基于浏览器 **WebCodecs `VideoDecoder` + `<canvas>`**（含自动降级 `<img>` 模式）渲染实时画面，支持鼠标点击、拖拽滑动、键盘输入与常用导航键（返回/主页/多任务/Esc/Enter），支持画质/帧率档位切换与**分屏模式**（左侧/上方远控画面 + 右侧实时日志/归因/logcat 同屏联动）。
+  - 后端 `pc/src/ddbg/remote.py`：复用本机 `scrcpy-server`（自动探测路径与版本），通过 `adb push` + `adb forward` 启动 Android `MediaCodec` H.264 硬件编码视频流（同时兼容 `scrcpy >= 5.0` 的 `send_stream_meta` + Session 包协议与 `<= 4.x` 协议，启用 `cleanup=false`、`TCP_NODELAY` 与 `low-latency=1,i-frame-interval=2`），经 `WS /local/remote/ws` 将配置帧与关键/普通帧推送给浏览器，并配合 `ws_per_message_deflate=False` 与串行会话锁消除切清晰度竞态与掉帧。
+  - 免权限低延迟 UHID 操控 (`uhid.py`)：通过 `scrcpy-server` 控制通道注册内核级虚拟键盘/绝对触控笔/滚轮鼠标/导航键（绕过 HyperOS `INJECT_EVENTS` 限制），支持横竖屏旋转逆变换、实时 hover 光标同步、滚轮滚动与 6 键无冲长按；同时为快照流与 MCP `ddbg_input` 补充 `check_input_permission()` 显式报错。
+  - 兼容兜底与体验优化：支持 `screencap` 快照帧流降级；前端 `RemoteScreenPanel.tsx` 基于 WebCodecs `VideoDecoder` + `requestAnimationFrame` 最新帧合并渲染，并修复纯中文应用名上传校验（`Sidebar.tsx` 生成稳定 ASCII 应用名）。
 
 **阶段交付标准**：局域网内打开 `ddbg ui` 即可在浏览器同屏远程操控真机并查看日志；外部 AI Agent 接入 `ddbg mcp` 后可自主完成状态巡检、推包、运行、截屏、输入交互与日志归因，与人类共享同一套运行状态。
+
+---
+
+### Phase 2.6：DroidDeck 独立虚拟屏远控模式（路线 A 实施计划，预计 0.5 ~ 1 天）
+
+目标：支持浏览器「只连 DroidDeck 桌面」，彻底摆脱手机主屏挖孔/状态栏/手势条/旋转偏移干扰，并让手机物理屏幕可独立使用或息屏。
+
+> **架构选型依据（REDMI K80 Android 16 / HyperOS 实机探测结论）**：
+> - **选用路线 A（`scrcpy 5.0` 独立虚拟屏 `new_display` + UHID 独占绑定）**：实测 `new_display=1280x720/160` 可零配置创建纯净 16:9 虚拟屏（`rotation=0`、无挖孔），继续走高通 `c2.qti.avc.encoder` 硬件 H.264 编码不抢占 Wine/FEX CPU，且 `scrcpy 5.0.1` 自动将 UHID 虚拟键鼠独占绑定到该虚拟屏（`AssociatedDisplayUniqueIdByPort` 精确映射 `0..W × 0..H`），无需开启 HyperOS「USB 调试（安全设置）」。
+> - **暂不采用路线 B（容器内 KDE Plasma 6 / PipeWire / VNC / RDP）**：Linux 容器内无高通硬编（Turnip 尚无 Vulkan Video 编码），ARM64 CPU 软编会与游戏抢占算力并加剧发热，且额外受 `xdg-desktop-portal-kde` 授权与安卓后台保活制约。
+
+- [ ] **2.6.1 后端虚拟屏流与 App 拉起 (`remote.py` + `uhid.py` + `server.py`)**
+  - `stream_scrcpy_h264()` 新增 `display_mode: Literal["mirror", "virtual"] = "mirror"`、`virtual_size: str = "1280x720/160"` 与 `start_app: str | None = None` 参数；虚拟屏模式传 `new_display=<W>x<H>/<DPI>` 与 `vd_destroy_content=false`（断连不强杀 DroidDeck 会话）。
+  - 在 `ScrcpyUhidController` 中支持发送 scrcpy `TYPE_START_APP (16)` 控制消息，在虚拟屏就绪后一键拉起/迁入 `com.droiddeck.launcher`，并强制 `rotation=0` 跳过主屏旋转查询。
+  - `WS /local/remote/ws` 新增查询参数 `display=mirror|virtual` 与 `virtual_res=1280x720|1600x900|1920x1080`，并在 `StreamMeta` 中回传 `display_mode` 与虚拟屏 `display_id`。
+- [ ] **2.6.2 Web 端画面模式切换与快捷操作 (`RemoteScreenPanel.tsx`)**
+  - 远控工具栏新增画面模式切换开关：**「DroidDeck 虚拟屏 (16:9)」** 与 **「手机主屏镜像」**（切换时自动复用串行锁平滑重建会话）。
+  - 虚拟屏模式下画质档位自动切换为 16:9 分辨率选项（`1280×720 / 60fps`、`1600×900 / 60fps`、`1920×1080 / 60fps`），并提供「重新拉起 DroidDeck」快捷按钮。
+  - 若手机主屏此前已启动旧比例的 `kwin_wayland` 会话，在状态提示中给出“如需充满 16:9，可在虚拟屏内重启一次桌面会话”的友好提示。
+- [ ] **2.6.3 单元测试与真机验收 (`tests/test_remote.py`)**
+  - 补充 `new_display` 启动参数构造、`TYPE_START_APP` 编码与 `display=virtual` 强制 `rotation=0` 单测。
+  - REDMI K80 真机端到端验证：虚拟屏拉起 DroidDeck、16:9 全屏显示、鼠标 1:1 绝对精准同步、键盘长按与滚轮正常、断开连接后 DroidDeck 会话保活、主屏镜像与虚拟屏互切无崩溃/无掉帧。
+
+**阶段交付标准**：用户在 Web 端切到「DroidDeck 虚拟屏」即可获得纯净 16:9、高通硬编 60fps、光标 1:1 精准对齐的独立 DroidDeck 桌面，且手机主屏互不干扰。
 
 ---
 

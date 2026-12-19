@@ -84,9 +84,26 @@ async function readEntryRecursive(
   return [];
 }
 
+function shortStableHash(str: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(16).padStart(8, "0").slice(0, 6);
+}
+
 function sanitizeAppName(raw: string): string {
-  const stripped = raw.replace(/\.(zip|exe)$/i, "");
-  return stripped.replace(/[^A-Za-z0-9._-]/g, "_") || "demo";
+  const stripped = raw.trim().replace(/\.(zip|exe)$/i, "");
+  const ascii = stripped
+    .replace(/[^A-Za-z0-9._-]+/g, "_")
+    .replace(/^[^A-Za-z0-9]+/, "")
+    .replace(/_+$/, "")
+    .slice(0, 120);
+  if (ascii && /^[A-Za-z0-9]/.test(ascii)) {
+    return ascii;
+  }
+  return stripped ? `app_${shortStableHash(stripped)}` : "demo";
 }
 
 export function Sidebar(props: SidebarProps) {

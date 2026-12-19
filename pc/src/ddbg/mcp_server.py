@@ -13,6 +13,7 @@ from ddbg.adb import (
     LOGCAT_PRESETS,
     AdbError,
     AdbInputSession,
+    check_input_permission,
     ensure_forward,
     find_adb,
     get_screen_size,
@@ -80,6 +81,7 @@ def create_mcp_server(
     target_token = token if token is not None else active_cfg.token
 
     input_sessions: dict[str, AdbInputSession] = {}
+    verified_input_serials: set[str] = set()
 
     def _get_adb_and_serial() -> tuple[str, str]:
         if no_adb:
@@ -390,6 +392,11 @@ def create_mcp_server(
         if not allow_input:
             raise ToolError("ddbg_input is disabled (--no-input).")
         adb_path, serial = _get_adb_and_serial()
+        if serial not in verified_input_serials:
+            ok_perm, perm_err = check_input_permission(adb_path, serial)
+            if not ok_perm:
+                raise ToolError(perm_err or "ADB input injection is blocked by Android permissions.")
+            verified_input_serials.add(serial)
         sess = _get_input_session(adb_path, serial)
         act = action.strip().lower()
 

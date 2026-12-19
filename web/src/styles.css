@@ -919,6 +919,14 @@ body,
   background: #05070b;
 }
 
+.remote-warning-banner {
+  padding: 6px 12px;
+  font-size: 12px;
+  background: rgba(245, 158, 11, 0.16);
+  border-bottom: 1px solid rgba(245, 158, 11, 0.4);
+  color: #fde68a;
+}
+
 .remote-stage {
   flex: 1;
   min-height: 0;

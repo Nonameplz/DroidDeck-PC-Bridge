@@ -583,7 +583,13 @@ def ui(
     )
     if open_browser:
         threading.Timer(0.8, lambda: webbrowser.open(ui_url)).start()
-    uvicorn.run(fastapi_app, host=host, port=port, log_level="warning")
+    uvicorn.run(
+        fastapi_app,
+        host=host,
+        port=port,
+        log_level="warning",
+        ws_per_message_deflate=False,
+    )
 
 
 @app.command()

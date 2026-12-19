@@ -317,6 +317,8 @@ def adb_disconnect(adb_path: str, address: str | None = None) -> str:
 
 
 _RE_WM_SIZE = re.compile(r"(Override|Physical)\s+size:\s*(\d+)\s*x\s*(\d+)", re.IGNORECASE)
+_RE_VIEWPORT_ORIENT = re.compile(r"Viewport\s+INTERNAL:[^\n]*\borientation=([0-3])\b")
+_RE_ROTATION_NUM = re.compile(r"\b(?:mCurrentOrientation|rotation)\s*=\s*\{?([0-3])\}?")
 _RE_KEYCODE = re.compile(r"^[A-Za-z0-9_]+$")
 
 
@@ -339,6 +341,52 @@ def get_screen_size(adb_path: str, serial: str | None = None) -> tuple[int, int]
     if physical:
         return physical
     raise AdbError(f"Could not parse wm size output: {proc.stdout.strip()!r}")
+
+
+def parse_display_rotation(text: str) -> int:
+    """Parse Android Surface rotation (0=0°, 1=90° CCW, 2=180°, 3=270° CCW) from dumpsys output."""
+    m = _RE_VIEWPORT_ORIENT.search(text)
+    if m:
+        return int(m.group(1))
+    m2 = _RE_ROTATION_NUM.search(text)
+    if m2:
+        return int(m2.group(1))
+    return 0
+
+
+def get_display_rotation(adb_path: str, serial: str | None = None, timeout: float = 4.0) -> int:
+    """Query the active internal display rotation (0, 1, 2, or 3) via ADB."""
+    proc = _run_adb(
+        adb_path,
+        ["shell", "dumpsys input | grep -m1 'Viewport INTERNAL:'"],
+        serial=serial,
+        timeout=timeout,
+    )
+    if proc.returncode == 0 and proc.stdout.strip():
+        return parse_display_rotation(proc.stdout)
+    proc2 = _run_adb(
+        adb_path,
+        ["shell", "dumpsys display | grep -m1 'mCurrentOrientation='"],
+        serial=serial,
+        timeout=timeout,
+    )
+    if proc2.returncode == 0 and proc2.stdout.strip():
+        return parse_display_rotation(proc2.stdout)
+    return 0
+
+
+def check_input_permission(adb_path: str, serial: str | None = None, timeout: float = 5.0) -> tuple[bool, str | None]:
+    """Check whether `adb shell input` is allowed (detects HyperOS/MIUI INJECT_EVENTS block)."""
+    proc = _run_adb(adb_path, ["shell", "input", "keyevent", "0"], serial=serial, timeout=timeout)
+    combined = (proc.stderr + "\n" + proc.stdout).strip()
+    if proc.returncode == 0 and "SecurityException" not in combined and "INJECT_EVENTS" not in combined:
+        return True, None
+    if "INJECT_EVENTS" in combined or "SecurityException" in combined:
+        return (
+            False,
+            "系统拒绝了 ADB 输入注入（INJECT_EVENTS）。小米/红米 HyperOS 请在手机「设置 → 开发者选项」中开启「USB 调试（安全设置）」。",
+        )
+    return False, combined or f"input keyevent failed (exit {proc.returncode})"
 
 
 def format_adb_input_text(content: str) -> str:
