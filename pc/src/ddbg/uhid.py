@@ -16,6 +16,7 @@ import struct
 TYPE_UHID_CREATE = 12
 TYPE_UHID_INPUT = 13
 TYPE_UHID_DESTROY = 14
+TYPE_START_APP = 16
 
 UHID_ID_KEYBOARD = 1
 UHID_ID_PEN = 2
@@ -269,6 +270,15 @@ def build_uhid_destroy(dev_id: int) -> bytes:
     return struct.pack(">BH", TYPE_UHID_DESTROY, dev_id)
 
 
+def build_start_app(package: str) -> bytes:
+    """Serialize scrcpy `TYPE_START_APP` control message (1B type + 1B len + UTF-8 name)."""
+    pkg = package.strip()
+    if not pkg:
+        raise ValueError("Package name must not be empty")
+    raw = pkg.encode("utf-8")[:255]
+    return struct.pack(">BB", TYPE_START_APP, len(raw)) + raw
+
+
 def _norm_to_hid_abs(val: float) -> int:
     clamped = max(0.0, min(1.0, float(val)))
     return int(round(clamped * 32767))
@@ -367,23 +377,38 @@ class ScrcpyUhidController:
         return _norm_to_hid_abs(hx), _norm_to_hid_abs(hy)
 
     async def pointer_down(self, nx: float, ny: float, button: int = 0) -> None:
-        """Press virtual stylus/touch at normalized (0..1, 0..1)."""
+        """Press virtual stylus/touch at normalized (0..1, 0..1).
+
+        button=0: left click (InRange | Tip = 0x05)
+        button=2: right click / context menu at exact (x, y) via pure Stylus Barrel (InRange | Barrel = 0x06, Tip=0)
+        button=1: middle click via virtual mouse BTN_MIDDLE after positioning cursor
+        """
         x, y = self._to_hid_xy(nx, ny)
         async with self._lock:
             self._last_xy = (x, y)
             if button == 2:
-                # Right click: trigger Android Back via Consumer AC Back
-                await self._send_raw(build_uhid_input(UHID_ID_NAV, struct.pack("<H", CONSUMER_AC_BACK)))
+                # Pure Barrel Switch (Tip=0): emits clean ACTION_BUTTON_PRESS at (x, y) without a left tap
+                await self._send_raw(build_uhid_input(UHID_ID_PEN, struct.pack("<BHH", 0x06, x, y)), flush=False)
+                return
+            if button == 1:
+                self._writer.write(build_uhid_input(UHID_ID_PEN, struct.pack("<BHH", 0x04, x, y)))
+                self._writer.write(build_uhid_input(UHID_ID_MOUSE, struct.pack("<Bbbb", 0x04, 0, 0, 0)))
+                await self._writer.drain()
                 await asyncio.sleep(0.025)
-                await self._send_raw(build_uhid_input(UHID_ID_NAV, struct.pack("<H", 0)))
+                await self._send_raw(build_uhid_input(UHID_ID_MOUSE, struct.pack("<Bbbb", 0x00, 0, 0, 0)), flush=False)
                 return
             # InRange (0x04) | TipSwitch (0x01) = 0x05
             await self._send_raw(build_uhid_input(UHID_ID_PEN, struct.pack("<BHH", 0x05, x, y)), flush=False)
 
-    async def pointer_move(self, nx: float, ny: float, pressed: bool = True) -> None:
+    async def pointer_move(self, nx: float, ny: float, pressed: bool = True, button: int = 0) -> None:
         """Move virtual stylus/touch to normalized (0..1, 0..1)."""
         x, y = self._to_hid_xy(nx, ny)
-        flags = 0x05 if pressed else 0x04
+        if not pressed:
+            flags = 0x04
+        elif button == 2:
+            flags = 0x06
+        else:
+            flags = 0x05
         async with self._lock:
             self._last_xy = (x, y)
             await self._send_raw(build_uhid_input(UHID_ID_PEN, struct.pack("<BHH", flags, x, y)), flush=False)
@@ -517,6 +542,12 @@ class ScrcpyUhidController:
                 await asyncio.sleep(0.012)
                 await self._send_raw(build_uhid_input(UHID_ID_KEYBOARD, bytes(8)))
                 await asyncio.sleep(0.012)
+
+    async def start_app(self, package: str) -> None:
+        """Launch or bring an Android package onto the active scrcpy display."""
+        payload = build_start_app(package)
+        async with self._lock:
+            await self._send_raw(payload)
 
     async def close(self) -> None:
         """Cleanly destroy virtual UHID devices and close control socket."""

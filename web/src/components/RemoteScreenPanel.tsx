@@ -6,15 +6,61 @@ const FRAME_H264_KEY = 0x02;
 const FRAME_PNG_SNAPSHOT = 0x10;
 
 type QualityPreset = "fast" | "balanced" | "sharp" | "snapshot";
+type DisplayMode = "virtual" | "mirror";
 
 const QUALITY_CONFIG: Record<
   QualityPreset,
-  { label: string; mode: "auto" | "snapshot"; maxSize: number; maxFps: number; bitRate: number; snapFps: number }
+  {
+    mirrorLabel: string;
+    virtualLabel: string;
+    virtualRes: string;
+    mode: "auto" | "snapshot";
+    maxSize: number;
+    maxFps: number;
+    bitRate: number;
+    snapFps: number;
+  }
 > = {
-  fast: { label: "流畅 960p/30", mode: "auto", maxSize: 960, maxFps: 30, bitRate: 2_500_000, snapFps: 4 },
-  balanced: { label: "均衡 1280p/60", mode: "auto", maxSize: 1280, maxFps: 60, bitRate: 6_000_000, snapFps: 3 },
-  sharp: { label: "高清 1600p/60", mode: "auto", maxSize: 1600, maxFps: 60, bitRate: 8_000_000, snapFps: 3 },
-  snapshot: { label: "兼容快照流", mode: "snapshot", maxSize: 1280, maxFps: 10, bitRate: 1_000_000, snapFps: 3 },
+  fast: {
+    mirrorLabel: "流畅 960p/30",
+    virtualLabel: "720p/60 (1280×720)",
+    virtualRes: "1280x720",
+    mode: "auto",
+    maxSize: 960,
+    maxFps: 30,
+    bitRate: 3_500_000,
+    snapFps: 4,
+  },
+  balanced: {
+    mirrorLabel: "均衡 1280p/60",
+    virtualLabel: "900p/60 (1600×900)",
+    virtualRes: "1600x900",
+    mode: "auto",
+    maxSize: 1280,
+    maxFps: 60,
+    bitRate: 6_000_000,
+    snapFps: 3,
+  },
+  sharp: {
+    mirrorLabel: "高清 1600p/60",
+    virtualLabel: "1080p/60 (1920×1080)",
+    virtualRes: "1920x1080",
+    mode: "auto",
+    maxSize: 1600,
+    maxFps: 60,
+    bitRate: 8_000_000,
+    snapFps: 3,
+  },
+  snapshot: {
+    mirrorLabel: "兼容快照流",
+    virtualLabel: "兼容快照流（主屏）",
+    virtualRes: "1280x720",
+    mode: "snapshot",
+    maxSize: 1280,
+    maxFps: 10,
+    bitRate: 1_000_000,
+    snapFps: 3,
+  },
 };
 
 const SPECIAL_KEY_MAP: Record<string, string> = {
@@ -69,10 +115,12 @@ interface RemoteScreenPanelProps {
 }
 
 export function RemoteScreenPanel({ adbFound, hasDevice, compact = false }: RemoteScreenPanelProps) {
-  const [quality, setQuality] = useState<QualityPreset>("balanced");
+  const [displayMode, setDisplayMode] = useState<DisplayMode>("virtual");
+  const [quality, setQuality] = useState<QualityPreset>("fast");
   const [connected, setConnected] = useState(false);
   const [connecting, setConnecting] = useState(false);
   const [activeMode, setActiveMode] = useState<"h264" | "snapshot" | null>(null);
+  const [activeDisplayMode, setActiveDisplayMode] = useState<DisplayMode>("virtual");
   const [inputMode, setInputMode] = useState<"uhid" | "adb" | null>(null);
   const [inputWarning, setInputWarning] = useState<string | null>(null);
   const [resolution, setResolution] = useState<string>("-");
@@ -157,7 +205,7 @@ export function RemoteScreenPanel({ adbFound, hasDevice, compact = false }: Remo
   }, []);
 
   const connect = useCallback(
-    (presetOverride?: QualityPreset, forceSnapshot = false) => {
+    (presetOverride?: QualityPreset, forceSnapshot = false, displayOverride?: DisplayMode) => {
       disconnect();
       if (!adbFound || !hasDevice) {
         setStatusText("未检测到已就绪的 ADB 设备（USB 或局域网无线 ADB）。");
@@ -165,13 +213,18 @@ export function RemoteScreenPanel({ adbFound, hasDevice, compact = false }: Remo
       }
 
       const qKey = presetOverride ?? quality;
+      const dMode = displayOverride ?? displayMode;
       const q = QUALITY_CONFIG[qKey];
       const useSnapshot = forceSnapshot || q.mode === "snapshot" || !hasWebCodecs();
+      const effectiveFps = dMode === "virtual" && qKey === "fast" ? 60 : q.maxFps;
       const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
       const params = new URLSearchParams({
         mode: useSnapshot ? "snapshot" : "auto",
+        display: useSnapshot ? "mirror" : dMode,
+        virtual_res: q.virtualRes,
+        start_app: dMode === "virtual" ? "com.droiddeck.launcher" : "",
         max_size: String(q.maxSize),
-        max_fps: String(q.maxFps),
+        max_fps: String(effectiveFps),
         bit_rate: String(q.bitRate),
         snap_fps: String(q.snapFps),
       });
@@ -181,7 +234,9 @@ export function RemoteScreenPanel({ adbFound, hasDevice, compact = false }: Remo
       setStatusText(
         !hasWebCodecs() && q.mode !== "snapshot"
           ? "当前浏览器非安全上下文/不支持 WebCodecs，使用兼容快照流连接中..."
-          : "正在启动远控视频流..."
+          : dMode === "virtual" && !useSnapshot
+            ? `正在启动 DroidDeck 独立虚拟屏 (${q.virtualRes})...`
+            : "正在启动远控视频流..."
       );
 
       const ws = new WebSocket(wsUrl);
@@ -201,6 +256,8 @@ export function RemoteScreenPanel({ adbFound, hasDevice, compact = false }: Remo
             const msg = JSON.parse(ev.data);
             if (msg.type === "meta") {
               setActiveMode(msg.mode === "h264" ? "h264" : "snapshot");
+              const nextDisp: DisplayMode = msg.display_mode === "virtual" ? "virtual" : "mirror";
+              setActiveDisplayMode(nextDisp);
               const nextInput: "uhid" | "adb" = msg.input_mode === "uhid" ? "uhid" : "adb";
               inputModeRef.current = nextInput;
               setInputMode(nextInput);
@@ -211,9 +268,10 @@ export function RemoteScreenPanel({ adbFound, hasDevice, compact = false }: Remo
                 canvasRef.current.height = msg.height;
                 ctxRef.current = null;
               }
+              const dispLabel = nextDisp === "virtual" ? "DroidDeck 虚拟屏 · " : "主屏镜像 · ";
               const extra = msg.note ? ` · ${msg.note}` : msg.scrcpy_version ? ` · scrcpy ${msg.scrcpy_version}` : "";
               const ctrlLabel = nextInput === "uhid" ? " · UHID 键鼠直连" : " · ADB 输入";
-              setStatusText(`${msg.mode === "h264" ? "H.264 硬件编码流" : "PNG 快照流"}${extra}${ctrlLabel}`);
+              setStatusText(`${dispLabel}${msg.mode === "h264" ? "H.264 硬件编码流" : "PNG 快照流"}${extra}${ctrlLabel}`);
             } else if (msg.type === "input_warning") {
               setInputWarning(String(msg.message || ""));
             } else if (msg.type === "error") {
@@ -289,7 +347,7 @@ export function RemoteScreenPanel({ adbFound, hasDevice, compact = false }: Remo
               },
               error: (err: DOMException) => {
                 setStatusText(`H.264 解码失败（${err.message}），正在自动降级为快照流...`);
-                connect(qKey, true);
+                connect(qKey, true, "mirror");
               },
             });
             dec.configure({
@@ -300,7 +358,7 @@ export function RemoteScreenPanel({ adbFound, hasDevice, compact = false }: Remo
             decoderRef.current = dec;
           } catch (err) {
             setStatusText(`WebCodecs 初始化失败（${String(err)}），正在降级为快照流...`);
-            connect(qKey, true);
+            connect(qKey, true, "mirror");
           }
           return;
         }
@@ -349,7 +407,7 @@ export function RemoteScreenPanel({ adbFound, hasDevice, compact = false }: Remo
         setFps(0);
       };
     },
-    [adbFound, hasDevice, quality, disconnect, cleanupDecoder]
+    [adbFound, hasDevice, quality, displayMode, disconnect, cleanupDecoder]
   );
 
   useEffect(() => {
@@ -405,15 +463,18 @@ export function RemoteScreenPanel({ adbFound, hasDevice, compact = false }: Remo
 
   const handlePointerDown = (e: React.PointerEvent<HTMLElement>) => {
     if (!connected) return;
-    if (e.button !== 0 && e.button !== 2) return;
+    if (e.button !== 0 && e.button !== 1 && e.button !== 2) return;
     stageRef.current?.focus({ preventScroll: true });
     const { x, y } = getNormalizedCoords(e);
     const now = performance.now();
     if (inputModeRef.current === "uhid") {
-      if (e.button === 0) {
-        e.currentTarget.setPointerCapture?.(e.pointerId);
-        pointerDownRef.current = { x, y, t: now, button: 0, lastMoveT: now };
+      if (e.button === 1) {
+        e.preventDefault();
+        sendControl({ type: "pointer_down", x, y, button: 1 });
+        return;
       }
+      e.currentTarget.setPointerCapture?.(e.pointerId);
+      pointerDownRef.current = { x, y, t: now, button: e.button, lastMoveT: now };
       sendControl({ type: "pointer_down", x, y, button: e.button });
       return;
     }
@@ -427,12 +488,12 @@ export function RemoteScreenPanel({ adbFound, hasDevice, compact = false }: Remo
     const ws = wsRef.current;
     const start = pointerDownRef.current;
     const now = performance.now();
-    if (start && start.button === 0) {
+    if (start && (start.button === 0 || start.button === 2)) {
       if (now - start.lastMoveT < 14) return;
       if (ws && ws.bufferedAmount > 65536) return;
       start.lastMoveT = now;
       const { x, y } = getNormalizedCoords(e);
-      sendControl({ type: "pointer_move", x, y, pressed: true });
+      sendControl({ type: "pointer_move", x, y, pressed: true, button: start.button });
       return;
     }
     // Live hover cursor sync (keeps DroidDeck/Android pointer aligned 1:1 with PC cursor)
@@ -538,16 +599,29 @@ export function RemoteScreenPanel({ adbFound, hasDevice, compact = false }: Remo
           )}
           <select
             className="select select-xs"
+            value={displayMode}
+            title="切换 DroidDeck 独立虚拟屏（16:9 无挖孔）或手机主屏镜像"
+            onChange={(e) => {
+              const nextDisp = e.target.value as DisplayMode;
+              setDisplayMode(nextDisp);
+              if (connected) connect(quality, false, nextDisp);
+            }}
+          >
+            <option value="virtual">DroidDeck 虚拟屏 (16:9)</option>
+            <option value="mirror">手机主屏镜像</option>
+          </select>
+          <select
+            className="select select-xs"
             value={quality}
             onChange={(e) => {
               const next = e.target.value as QualityPreset;
               setQuality(next);
-              if (connected) connect(next);
+              if (connected) connect(next, false, displayMode);
             }}
           >
             {(Object.keys(QUALITY_CONFIG) as QualityPreset[]).map((k) => (
               <option key={k} value={k}>
-                {QUALITY_CONFIG[k].label}
+                {displayMode === "virtual" ? QUALITY_CONFIG[k].virtualLabel : QUALITY_CONFIG[k].mirrorLabel}
               </option>
             ))}
           </select>
@@ -559,6 +633,15 @@ export function RemoteScreenPanel({ adbFound, hasDevice, compact = false }: Remo
         </div>
 
         <div className="row gap-xs flex-wrap">
+          {connected && activeDisplayMode === "virtual" && inputMode === "uhid" && (
+            <button
+              className="btn btn-xs btn-secondary"
+              title="将 DroidDeck 拉起到当前独立虚拟屏（若之前在主屏已启动旧比例桌面，可在虚拟屏内重启一次桌面以铺满 16:9）"
+              onClick={() => sendControl({ type: "start_app", package: "com.droiddeck.launcher" })}
+            >
+              拉起 DroidDeck
+            </button>
+          )}
           <button className="btn btn-xs btn-secondary" disabled={!connected} onClick={() => sendControl({ type: "key", keycode: "back" })}>
             返回
           </button>
@@ -622,7 +705,7 @@ export function RemoteScreenPanel({ adbFound, hasDevice, compact = false }: Remo
         onContextMenu={(e) => e.preventDefault()}
         title={
           inputMode === "uhid"
-            ? "点击画面即可实时操控：左键点击/拖拽、右键返回、滚轮滚动、全键盘按下/长按（UHID 低延迟免权限）"
+            ? "点击画面即可实时操控：左键点击/拖拽、右键菜单、中键点击、滚轮滚动、全键盘按下/长按（UHID 低延迟免权限）"
             : "点击画面即可操控与捕获键盘（支持方向键、Enter、Esc、Backspace 与 ASCII 输入）"
         }
       >
@@ -654,10 +737,10 @@ export function RemoteScreenPanel({ adbFound, hasDevice, compact = false }: Remo
 
         {!connected && !connecting && (
           <div className="empty-state">
-            <p>支持鼠标点击、拖拽滑动与键盘输入（聚焦画面后直接键入）。</p>
+            <p>支持鼠标实时点击/拖拽/滚轮与全键盘长按（聚焦画面后直接键入）。</p>
             <p className="muted-text">
-              本机 <code>localhost</code> 优先使用 <code>scrcpy-server</code> H.264 硬件编码流（WebCodecs 低延迟解码）；
-              局域网普通 HTTP 访问时自动降级为兼容快照流。
+              默认以 <strong>DroidDeck 独立虚拟屏 (16:9)</strong> 连接：无挖孔、无旋转偏移、手机物理屏可独立息屏，
+              UHID 键鼠独占绑定虚拟屏（无需开启 HyperOS 安全调试）；亦可一键切回「手机主屏镜像」。
             </p>
           </div>
         )}

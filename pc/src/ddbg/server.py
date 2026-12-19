@@ -514,6 +514,9 @@ def create_app(
     async def local_remote_ws(
         websocket: WebSocket,
         mode: str = "auto",
+        display: str = "mirror",
+        virtual_res: str = "1280x720",
+        start_app: str = "com.droiddeck.launcher",
         max_size: int = 1280,
         max_fps: int = 30,
         bit_rate: int = 4_000_000,
@@ -597,6 +600,7 @@ def create_app(
                                 float(msg["x"]),
                                 float(msg["y"]),
                                 pressed=bool(msg.get("pressed", True)),
+                                button=int(msg.get("button") or 0),
                             )
                         elif kind == "pointer_up":
                             await ctrl.pointer_up(float(msg["x"]), float(msg["y"]))
@@ -622,6 +626,10 @@ def create_app(
                             )
                         elif kind == "text":
                             await ctrl.type_text(str(msg.get("text") or ""))
+                        elif kind == "start_app":
+                            pkg = str(msg.get("package") or start_app or "com.droiddeck.launcher").strip()
+                            if pkg:
+                                await ctrl.start_app(pkg)
                         elif kind == "key":
                             raw_key = str(msg.get("keycode") or "").strip()
                             if raw_key and not await ctrl.nav_key(raw_key):
@@ -651,9 +659,14 @@ def create_app(
                 except (ValueError, KeyError, AdbError, RuntimeError) as exc:
                     await websocket.send_json({"type": "warn", "message": str(exc)})
 
+        resolved_display = "virtual" if display.strip().lower() == "virtual" else "mirror"
+
         async def _sync_uhid_rotation() -> None:
             ctrl = uhid_ctrl[0]
             if ctrl is None:
+                return
+            if resolved_display == "virtual":
+                ctrl.set_rotation(0)
                 return
             try:
                 rot = await asyncio.to_thread(get_display_rotation, adb_path, serial)
@@ -679,6 +692,9 @@ def create_app(
                         bit_rate=bit_rate,
                         enable_control=True,
                         on_controller=_on_controller,
+                        display_mode=resolved_display,
+                        virtual_display=virtual_res,
+                        start_app=start_app if resolved_display == "virtual" else None,
                     ):
                         if isinstance(item, StreamMeta):
                             video_size[0], video_size[1] = item.width, item.height

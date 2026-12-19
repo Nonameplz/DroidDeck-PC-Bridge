@@ -149,10 +149,12 @@ def test_uhid_controller_lifecycle_and_reports() -> None:
         ctrl = ScrcpyUhidController(reader, writer)  # type: ignore[arg-type]
         await ctrl.setup()
         assert ctrl.is_open
-        # Pointer down/move/up + wheel
+        # Pointer down/move/up + right-click context menu + wheel
         await ctrl.pointer_down(0.5, 0.25, button=0)
         await ctrl.pointer_move(0.75, 0.5, pressed=True)
         await ctrl.pointer_up(0.75, 0.5)
+        await ctrl.pointer_down(0.5, 0.25, button=2)
+        await ctrl.pointer_up(0.5, 0.25)
         await ctrl.scroll(3)
         # Multi-key hold (ShiftLeft + KeyA) and release
         assert await ctrl.key_down("ShiftLeft") is True
@@ -173,8 +175,10 @@ def test_uhid_controller_lifecycle_and_reports() -> None:
     assert struct.pack(">BH", TYPE_UHID_CREATE, UHID_ID_PEN) in sent
     assert struct.pack(">BH", TYPE_UHID_CREATE, UHID_ID_MOUSE) in sent
     assert struct.pack(">BH", TYPE_UHID_CREATE, UHID_ID_NAV) in sent
-    # Verify pointer down (InRange|Tip = 0x05, x=16384, y=8192)
+    # Verify pointer down (InRange|Tip = 0x05, x=16384, y=8192) and pure right-click (InRange|Barrel = 0x06, no Tip 0x07)
     assert build_uhid_input(UHID_ID_PEN, struct.pack("<BHH", 0x05, 16384, 8192)) in sent
+    assert build_uhid_input(UHID_ID_PEN, struct.pack("<BHH", 0x06, 16384, 8192)) in sent
+    assert build_uhid_input(UHID_ID_PEN, struct.pack("<BHH", 0x07, 16384, 8192)) not in sent
     # Verify mouse wheel scroll +3
     assert build_uhid_input(UHID_ID_MOUSE, struct.pack("<Bbbb", 0, 0, 0, 3)) in sent
     # Verify ShiftLeft (0x02) + KeyA (0x04) report
@@ -229,3 +233,50 @@ def test_pointer_rotation_transform_and_display_rotation_parser() -> None:
     assert transform_pointer_coords(0.2, 0.7, 2) == pytest.approx((0.8, 0.3))
     # Rotation 3 (270 CCW): inv is (ny, 1 - nx)
     assert transform_pointer_coords(0.1, 0.8, 3) == pytest.approx((0.8, 0.9))
+
+
+def test_virtual_display_args_and_start_app_message() -> None:
+    from ddbg.remote import build_scrcpy_server_args, normalize_virtual_display_spec
+    from ddbg.uhid import TYPE_START_APP, ScrcpyUhidController, build_start_app
+
+    assert normalize_virtual_display_spec("1280x720") == "1280x720/160"
+    assert normalize_virtual_display_spec("1600x900") == "1600x900/200"
+    assert normalize_virtual_display_spec("1920x1080") == "1920x1080/240"
+    assert normalize_virtual_display_spec("1281x721/180") == "1280x720/180"
+    assert normalize_virtual_display_spec("invalid") == "1280x720/160"
+
+    v_args = build_scrcpy_server_args(
+        "5.0.1",
+        0x1234,
+        display_mode="virtual",
+        virtual_display="1920x1080",
+        max_fps=60,
+        bit_rate=8_000_000,
+    )
+    assert "new_display=1920x1080/240" in v_args
+    assert "vd_destroy_content=false" in v_args
+    assert "max_size=" not in v_args
+    assert "send_stream_meta=true" in v_args
+    assert "cleanup=false" in v_args
+
+    m_args = build_scrcpy_server_args("3.1", 0x1234, display_mode="mirror", max_size=1280)
+    assert "new_display=" not in m_args
+    assert "max_size=1280" in m_args
+    assert "send_codec_meta=true" in m_args
+
+    msg = build_start_app("com.droiddeck.launcher")
+    assert msg[:2] == bytes([TYPE_START_APP, len("com.droiddeck.launcher")])
+    assert msg[2:] == b"com.droiddeck.launcher"
+
+    async def _run_start_app() -> bytes:
+        reader = asyncio.StreamReader()
+        reader.feed_eof()
+        writer = _DummyWriter()
+        ctrl = ScrcpyUhidController(reader, writer)  # type: ignore[arg-type]
+        await ctrl.setup()
+        await ctrl.start_app("com.droiddeck.launcher")
+        await ctrl.close()
+        return bytes(writer.buf)
+
+    sent = asyncio.run(_run_start_app())
+    assert msg in sent

@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import random
+import re
 import socket
 import struct
 import subprocess
@@ -32,6 +33,78 @@ _V5_FLAG_CONFIG = 1 << 62
 _V5_FLAG_KEYFRAME = 1 << 61
 _MAX_PACKET_SIZE = 16 * 1024 * 1024
 _PUSHED_CACHE: dict[str, int] = {}
+_RE_VIRTUAL_DISPLAY = re.compile(r"^\s*(\d{3,4})x(\d{3,4})(?:/(\d{2,3}))?\s*$")
+
+
+def normalize_virtual_display_spec(spec: str) -> str:
+    """Validate and normalize a scrcpy `new_display` spec (`WxH/DPI`)."""
+    m = _RE_VIRTUAL_DISPLAY.match(spec or "")
+    if not m:
+        return "1280x720/160"
+    w = max(640, min(int(m.group(1)), 2560))
+    h = max(360, min(int(m.group(2)), 2560))
+    # Align to 2px for hardware AVC encoders (e.g. c2.qti.avc.encoder)
+    w -= w % 2
+    h -= h % 2
+    if m.group(3):
+        dpi = max(120, min(int(m.group(3)), 480))
+    elif w >= 1920:
+        dpi = 240
+    elif w >= 1600:
+        dpi = 200
+    else:
+        dpi = 160
+    return f"{w}x{h}/{dpi}"
+
+
+def build_scrcpy_server_args(
+    version: str,
+    scid: int,
+    *,
+    max_size: int = 1280,
+    max_fps: int = 60,
+    bit_rate: int = 6_000_000,
+    enable_control: bool = True,
+    display_mode: str = "mirror",
+    virtual_display: str = "1280x720/160",
+) -> str:
+    """Build the remote `app_process ... com.genymobile.scrcpy.Server` command line."""
+    is_v5 = _scrcpy_major_version(version) >= 5
+    meta_opt = "send_stream_meta=true" if is_v5 else "send_codec_meta=true"
+    ctrl_opt = "control=true" if enable_control else "control=false"
+    parts = [
+        f"CLASSPATH={_REMOTE_SERVER_JAR}",
+        "app_process",
+        "/",
+        "com.genymobile.scrcpy.Server",
+        version,
+        f"scid={scid:x}",
+        "log_level=warn",
+        "tunnel_forward=true",
+        "cleanup=false",
+        "video=true",
+        "audio=false",
+        ctrl_opt,
+        "video_codec=h264",
+        "video_codec_options=low-latency=1,i-frame-interval=2",
+    ]
+    if display_mode == "virtual":
+        vd_spec = normalize_virtual_display_spec(virtual_display)
+        parts.append(f"new_display={vd_spec}")
+        parts.append("vd_destroy_content=false")
+    else:
+        parts.append(f"max_size={max(320, min(max_size, 2560))}")
+    parts.extend(
+        [
+            f"max_fps={max(5, min(max_fps, 60))}",
+            f"video_bit_rate={max(500_000, min(bit_rate, 16_000_000))}",
+            "send_device_meta=false",
+            meta_opt,
+            "send_frame_meta=true",
+            "send_dummy_byte=true",
+        ]
+    )
+    return " ".join(parts)
 
 
 def _scrcpy_major_version(version: str) -> int:
@@ -51,6 +124,7 @@ class StreamMeta:
     scrcpy_version: str | None = None
     note: str | None = None
     input_mode: str | None = None  # "uhid" | "adb"
+    display_mode: str = "mirror"  # "mirror" | "virtual"
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -62,6 +136,7 @@ class StreamMeta:
             "scrcpy_version": self.scrcpy_version,
             "note": self.note,
             "input_mode": self.input_mode,
+            "display_mode": self.display_mode,
         }
 
 
@@ -189,12 +264,16 @@ async def stream_scrcpy_h264(
     bit_rate: int = 4_000_000,
     enable_control: bool = False,
     on_controller: Callable[[ScrcpyUhidController], Awaitable[None]] | None = None,
+    display_mode: str = "mirror",
+    virtual_display: str = "1280x720/160",
+    start_app: str | None = None,
 ) -> AsyncIterator[StreamMeta | bytes]:
     """Start scrcpy-server on the Android device and yield StreamMeta + framed H.264 packets."""
     server_jar, version = await asyncio.to_thread(find_scrcpy_server, scrcpy_path)
     if not server_jar or not version:
         raise RuntimeError("scrcpy-server not found alongside scrcpy executable.")
 
+    resolved_display_mode = "virtual" if display_mode.strip().lower() == "virtual" else "mirror"
     await asyncio.to_thread(_ensure_server_pushed, adb_path, serial, server_jar)
 
     scid = random.randint(1, 0x7FFF_FFFF)
@@ -215,18 +294,15 @@ async def stream_scrcpy_h264(
     if fwd_proc.returncode != 0:
         raise RuntimeError(f"adb forward for scrcpy failed: {fwd_err.decode('utf-8', 'replace').strip()}")
 
-    is_v5 = _scrcpy_major_version(version) >= 5
-    meta_opt = "send_stream_meta=true" if is_v5 else "send_codec_meta=true"
-    ctrl_opt = "control=true" if enable_control else "control=false"
-    server_args = (
-        f"CLASSPATH={_REMOTE_SERVER_JAR} app_process / com.genymobile.scrcpy.Server {version} "
-        f"scid={scid:x} log_level=warn tunnel_forward=true cleanup=false "
-        f"video=true audio=false {ctrl_opt} video_codec=h264 "
-        f"video_codec_options=low-latency=1,i-frame-interval=2 "
-        f"max_size={max(320, min(max_size, 2560))} "
-        f"max_fps={max(5, min(max_fps, 60))} "
-        f"video_bit_rate={max(500_000, min(bit_rate, 16_000_000))} "
-        f"send_device_meta=false {meta_opt} send_frame_meta=true send_dummy_byte=true"
+    server_args = build_scrcpy_server_args(
+        version,
+        scid,
+        max_size=max_size,
+        max_fps=max_fps,
+        bit_rate=bit_rate,
+        enable_control=enable_control,
+        display_mode=resolved_display_mode,
+        virtual_display=virtual_display,
     )
     proc_kwargs: dict[str, object] = {
         "stdout": asyncio.subprocess.PIPE,
@@ -287,13 +363,19 @@ async def stream_scrcpy_h264(
             _enable_tcp_nodelay(ctrl_w)
             controller = ScrcpyUhidController(ctrl_r, ctrl_w)
             await controller.setup()
+            if resolved_display_mode == "virtual":
+                controller.set_rotation(0)
             if on_controller is not None:
                 await on_controller(controller)
+            if resolved_display_mode == "virtual" and start_app and start_app.strip():
+                await controller.start_app(start_app.strip())
 
         async for item in parse_scrcpy_stream(reader, version):
             yielded_any = True
-            if isinstance(item, StreamMeta) and controller is not None:
-                item.input_mode = "uhid"
+            if isinstance(item, StreamMeta):
+                item.display_mode = resolved_display_mode
+                if controller is not None:
+                    item.input_mode = "uhid"
             yield item
     except (asyncio.IncompleteReadError, ConnectionResetError) as exc:
         if not yielded_any:

@@ -213,17 +213,17 @@ flowchart LR
 > - **选用路线 A（`scrcpy 5.0` 独立虚拟屏 `new_display` + UHID 独占绑定）**：实测 `new_display=1280x720/160` 可零配置创建纯净 16:9 虚拟屏（`rotation=0`、无挖孔），继续走高通 `c2.qti.avc.encoder` 硬件 H.264 编码不抢占 Wine/FEX CPU，且 `scrcpy 5.0.1` 自动将 UHID 虚拟键鼠独占绑定到该虚拟屏（`AssociatedDisplayUniqueIdByPort` 精确映射 `0..W × 0..H`），无需开启 HyperOS「USB 调试（安全设置）」。
 > - **暂不采用路线 B（容器内 KDE Plasma 6 / PipeWire / VNC / RDP）**：Linux 容器内无高通硬编（Turnip 尚无 Vulkan Video 编码），ARM64 CPU 软编会与游戏抢占算力并加剧发热，且额外受 `xdg-desktop-portal-kde` 授权与安卓后台保活制约。
 
-- [ ] **2.6.1 后端虚拟屏流与 App 拉起 (`remote.py` + `uhid.py` + `server.py`)**
+- [x] **2.6.1 后端虚拟屏流与 App 拉起 (`remote.py` + `uhid.py` + `server.py`)**
   - `stream_scrcpy_h264()` 新增 `display_mode: Literal["mirror", "virtual"] = "mirror"`、`virtual_size: str = "1280x720/160"` 与 `start_app: str | None = None` 参数；虚拟屏模式传 `new_display=<W>x<H>/<DPI>` 与 `vd_destroy_content=false`（断连不强杀 DroidDeck 会话）。
   - 在 `ScrcpyUhidController` 中支持发送 scrcpy `TYPE_START_APP (16)` 控制消息，在虚拟屏就绪后一键拉起/迁入 `com.droiddeck.launcher`，并强制 `rotation=0` 跳过主屏旋转查询。
   - `WS /local/remote/ws` 新增查询参数 `display=mirror|virtual` 与 `virtual_res=1280x720|1600x900|1920x1080`，并在 `StreamMeta` 中回传 `display_mode` 与虚拟屏 `display_id`。
-- [ ] **2.6.2 Web 端画面模式切换与快捷操作 (`RemoteScreenPanel.tsx`)**
+- [x] **2.6.2 Web 端画面模式切换与快捷操作 (`RemoteScreenPanel.tsx`)**
   - 远控工具栏新增画面模式切换开关：**「DroidDeck 虚拟屏 (16:9)」** 与 **「手机主屏镜像」**（切换时自动复用串行锁平滑重建会话）。
   - 虚拟屏模式下画质档位自动切换为 16:9 分辨率选项（`1280×720 / 60fps`、`1600×900 / 60fps`、`1920×1080 / 60fps`），并提供「重新拉起 DroidDeck」快捷按钮。
   - 若手机主屏此前已启动旧比例的 `kwin_wayland` 会话，在状态提示中给出“如需充满 16:9，可在虚拟屏内重启一次桌面会话”的友好提示。
-- [ ] **2.6.3 单元测试与真机验收 (`tests/test_remote.py`)**
+- [x] **2.6.3 单元测试与真机验收 (`tests/test_remote.py`)**
   - 补充 `new_display` 启动参数构造、`TYPE_START_APP` 编码与 `display=virtual` 强制 `rotation=0` 单测。
-  - REDMI K80 真机端到端验证：虚拟屏拉起 DroidDeck、16:9 全屏显示、鼠标 1:1 绝对精准同步、键盘长按与滚轮正常、断开连接后 DroidDeck 会话保活、主屏镜像与虚拟屏互切无崩溃/无掉帧。
+  - REDMI K80 真机端到端验证：虚拟屏拉起 DroidDeck（`SessionActivity` 独立迁移至 `1280×720` 虚拟屏，手机主屏自动保持桌面互不干扰）、UHID 中心点 `(0.5, 0.5)` 精确命中 `(640, 360)` 零误差、`1280×720` 虚拟屏 ↔ `1920×1080` 虚拟屏 ↔ `1280×576` 主屏镜像连续切换无崩溃且 `vd_destroy_content=false` 保活会话。
 
 **阶段交付标准**：用户在 Web 端切到「DroidDeck 虚拟屏」即可获得纯净 16:9、高通硬编 60fps、光标 1:1 精准对齐的独立 DroidDeck 桌面，且手机主屏互不干扰。
 
