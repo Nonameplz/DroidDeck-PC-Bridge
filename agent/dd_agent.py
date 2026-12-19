@@ -15,6 +15,7 @@ import hashlib
 import hmac
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import json
 import os
 from pathlib import Path
@@ -23,14 +24,17 @@ import re
 import secrets
 import shutil
 import signal
+import socket
 import subprocess
 import sys
+import tarfile
 import threading
 import time
 import urllib.parse
 import uuid
 
-AGENT_VERSION = "0.1.0"
+AGENT_VERSION = "0.2.0"
+DEFAULT_GAMESCOPE_ARGS = ("-W", "1280", "-H", "720", "--force-grab-cursor")
 SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 RING_BUFFER_LIMIT = 5000
 UPLOAD_CHUNK_SIZE = 65536
@@ -65,6 +69,8 @@ while i < len(args):
         i += 1
 
 print(f"[mock-proton] launching {exe} args={args}", flush=True)
+if os.environ.get("DDBG_MOCK_WRAP") and os.environ.get("DDBG_MOCK_WRAP") != "direct":
+    print(f"[mock-proton] wrap={os.environ['DDBG_MOCK_WRAP']} wrap_args={os.environ.get('DDBG_MOCK_WRAP_ARGS', '')}", flush=True)
 if os.environ.get("WINEDEBUG"):
     print(f"0024:warn:module:load_dll mock WINEDEBUG={os.environ['WINEDEBUG']}", file=sys.stderr, flush=True)
 if os.environ.get("PROTON_LOG") == "1" and os.environ.get("PROTON_LOG_DIR"):
@@ -205,13 +211,178 @@ def discover_protons(steam_dir: Path, mock: bool = False) -> list[dict[str, str]
                     }
                 )
 
-    results.sort(
-        key=lambda item: (
-            0 if "droiddeck-proton" in item["name"].lower() else 1,
-            item["name"].lower(),
-        )
-    )
+    def _proton_sort_key(item: dict[str, str]) -> tuple[int, int, tuple[int, ...], str]:
+        name = item["name"]
+        lower = name.lower()
+        is_dd = 0 if "droiddeck-proton" in lower else 1
+        # Prefer native ARM64EC DroidDeck-Proton over x86-64 (FEX) builds by default
+        is_x64 = 1 if ("x86-64" in lower or "x86_64" in lower) else 0
+        # Sort higher version numbers first (e.g., 11-19.2 before 11-19.1)
+        nums = tuple(-int(n) for n in re.findall(r"\d+", name))
+        return (is_dd, is_x64, nums, lower)
+
+    results.sort(key=_proton_sort_key)
     return results
+
+
+def _is_loopback_bind(bind: str) -> bool:
+    return bind.strip().lower() in ("127.0.0.1", "localhost", "::1")
+
+
+def detect_lan_ips() -> list[str]:
+    """Best-effort detection of non-loopback IPv4 LAN addresses using stdlib only."""
+    found: list[str] = []
+
+    def _add(ip: str) -> None:
+        if not ip or ip.startswith("127.") or ip.startswith("169.254.") or ip == "0.0.0.0":
+            return
+        if ip not in found:
+            found.append(ip)
+
+    for probe in (("192.168.1.1", 80), ("10.0.0.1", 80), ("8.8.8.8", 80)):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.settimeout(0.2)
+            sock.connect(probe)
+            _add(sock.getsockname()[0])
+        except OSError:
+            pass
+        finally:
+            sock.close()
+
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            _add(str(info[4][0]))
+    except OSError:
+        pass
+    return found
+
+
+def detect_wrappers(steam_dir: Path, mock: bool = False) -> dict[str, str | None]:
+    """Locate optional wrapper runtimes (gamescope, Steam Linux Runtime)."""
+    if mock:
+        return {
+            "gamescope": "<mock-gamescope>",
+            "steam-runtime": "<mock-steam-runtime>",
+        }
+
+    gamescope_bin = shutil.which("gamescope")
+    if not gamescope_bin:
+        for cand in (
+            Path("/usr/bin/gamescope"),
+            Path("/usr/local/bin/gamescope"),
+            Path.home() / ".local" / "bin" / "gamescope",
+        ):
+            if cand.is_file() and os.access(cand, os.X_OK):
+                gamescope_bin = str(cand)
+                break
+
+    runtime_bin: str | None = None
+    runtime_candidates = [
+        steam_dir / "steamapps" / "common" / "SteamLinuxRuntime_sniper" / "run",
+        steam_dir / "steamapps" / "common" / "SteamLinuxRuntime_soldier" / "run",
+        steam_dir / "steamapps" / "common" / "SteamLinuxRuntime" / "run",
+        steam_dir / "ubuntu12_32" / "steam-runtime" / "run.sh",
+        Path("/usr/bin/steam-runtime"),
+    ]
+    for cand in runtime_candidates:
+        if cand.is_file():
+            runtime_bin = str(cand)
+            break
+
+    return {
+        "gamescope": gamescope_bin,
+        "steam-runtime": runtime_bin,
+    }
+
+
+def detect_staging_dir(workspace: Path) -> Path:
+    """Locate the shared staging directory reachable via ADB push on Android/DroidDeck."""
+    override = os.environ.get("DDBG_STAGING_DIR")
+    if override:
+        return Path(override).expanduser().resolve()
+    for base in (Path.home() / "Storage", Path("/sdcard"), Path("/storage/emulated/0")):
+        if base.is_dir():
+            return (base / "Download" / "DroidDeck-Bridge" / ".staging").resolve()
+    return (workspace / ".staging").resolve()
+
+
+class _LimitedReader(io.RawIOBase):
+    """Stream wrapper reading at most `limit` bytes from an HTTP rfile."""
+
+    def __init__(self, rfile, limit: int, on_read=None) -> None:
+        self._rfile = rfile
+        self._remaining = limit
+        self._on_read = on_read
+
+    def readable(self) -> bool:
+        return True
+
+    def read(self, size: int = -1) -> bytes:
+        if self._remaining <= 0:
+            return b""
+        to_read = self._remaining if size is None or size < 0 else min(size, self._remaining)
+        data = self._rfile.read(to_read)
+        if not data:
+            self._remaining = 0
+            return b""
+        self._remaining -= len(data)
+        if self._on_read is not None:
+            self._on_read(len(data))
+        return data
+
+    def readinto(self, b) -> int:
+        data = self.read(len(b))
+        n = len(data)
+        b[:n] = data
+        return n
+
+
+def extract_tar_stream_safe(fileobj, app_dir: Path) -> tuple[int, int]:
+    """Stream-extract a tar/tar.gz archive into `app_dir` with strict path & type safety."""
+    app_dir.mkdir(parents=True, exist_ok=True)
+    file_count = 0
+    total_bytes = 0
+    try:
+        with tarfile.open(fileobj=fileobj, mode="r|*") as tf:
+            for member in tf:
+                raw_name = member.name.replace("\\", "/")
+                if raw_name.startswith("/"):
+                    raise ValueError(f"Absolute path rejected in tar: {member.name!r}")
+                while raw_name.startswith("./"):
+                    raw_name = raw_name[2:]
+                if not raw_name or raw_name == ".":
+                    continue
+                if member.isdir():
+                    # Validate directory path safety as well
+                    resolve_safe_path(app_dir, raw_name.rstrip("/") + "/.dircheck")
+                    continue
+                if member.issym() or member.islnk() or not member.isfile():
+                    raise ValueError(f"Unsupported tar entry type rejected: {member.name!r}")
+
+                target = resolve_safe_path(app_dir, raw_name)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                src = tf.extractfile(member)
+                if src is None:
+                    continue
+                tmp_path = target.with_name(f".{target.name}.{uuid.uuid4().hex[:8]}.tmp")
+                try:
+                    with tmp_path.open("wb") as out:
+                        while True:
+                            chunk = src.read(UPLOAD_CHUNK_SIZE)
+                            if not chunk:
+                                break
+                            out.write(chunk)
+                            total_bytes += len(chunk)
+                    os.replace(tmp_path, target)
+                    file_count += 1
+                except Exception:
+                    if tmp_path.exists():
+                        tmp_path.unlink(missing_ok=True)
+                    raise
+    except tarfile.TarError as exc:
+        raise ValueError(f"Invalid tar archive: {exc}") from exc
+    return file_count, total_bytes
 
 
 class RunRecord:
@@ -230,6 +401,8 @@ class RunRecord:
         command: list[str],
         run_dir: Path,
         timeout: float | None,
+        wrap: str = "direct",
+        wrap_args: list[str] | None = None,
     ) -> None:
         self.run_id = run_id
         self.app = app
@@ -239,6 +412,8 @@ class RunRecord:
         self.prefix = prefix
         self.prefix_dir = prefix_dir
         self.mode = mode
+        self.wrap = wrap
+        self.wrap_args = list(wrap_args or [])
         self.command = command
         self.run_dir = run_dir
         self.log_path = run_dir / "run.log"
@@ -273,6 +448,8 @@ class RunRecord:
             "prefix": self.prefix,
             "prefix_dir": str(self.prefix_dir),
             "mode": self.mode,
+            "wrap": self.wrap,
+            "wrap_args": self.wrap_args,
             "command": self.command,
             "status": self.status,
             "exit_code": self.exit_code,
@@ -349,6 +526,7 @@ class AgentState:
         steam_dir: Path,
         token: str | None,
         mock: bool,
+        lan_mode: bool = False,
     ) -> None:
         self.workspace = workspace.resolve()
         self.apps_dir = self.workspace / "apps"
@@ -361,6 +539,7 @@ class AgentState:
         self.steam_dir = steam_dir
         self.token = token
         self.mock = mock
+        self.lan_mode = lan_mode
         self.started_at = time.time()
 
         self._runs_lock = threading.Lock()
@@ -427,14 +606,19 @@ class AgentState:
         return {
             "version": AGENT_VERSION,
             "mock": self.mock,
+            "lan_mode": self.lan_mode,
+            "lan_ips": detect_lan_ips() if self.lan_mode else [],
             "hostname": platform.node(),
             "arch": platform.machine(),
             "platform": platform.platform(),
             "python_version": platform.python_version(),
             "workspace": str(self.workspace),
             "workspace_free_mb": free_mb,
+            "staging_dir": str(detect_staging_dir(self.workspace)),
             "steam_dir": str(self.steam_dir),
             "protons": protons,
+            "wrappers": detect_wrappers(self.steam_dir, mock=self.mock),
+            "supports_tar_upload": True,
             "env": env_summary,
             "env_snapshot_loaded": bool(snapshot),
             "env_snapshot_keys": len(snapshot),
@@ -569,6 +753,17 @@ class AgentState:
         if verb not in ("wine", "runinprefix", "run", "waitforexitandrun"):
             raise ValueError("verb must be 'wine', 'runinprefix', 'run', or 'waitforexitandrun'")
 
+        wrap = str(body.get("wrap") or "direct").lower()
+        if wrap not in ("direct", "gamescope", "steam-runtime"):
+            raise ValueError("wrap must be 'direct', 'gamescope', or 'steam-runtime'")
+
+        raw_wrap_args = body.get("wrap_args") or []
+        if not isinstance(raw_wrap_args, list):
+            raise ValueError("'wrap_args' must be a list of strings")
+        wrap_args = [str(a) for a in raw_wrap_args]
+        if wrap == "gamescope" and mode == "headless":
+            raise ValueError("wrap='gamescope' requires mode='gui' (not compatible with headless)")
+
         timeout_raw = body.get("timeout")
         timeout: float | None = None
         if timeout_raw is not None:
@@ -598,6 +793,11 @@ class AgentState:
             env[str(k)] = str(v)
 
         if self.mock:
+            env["DDBG_MOCK_WRAP"] = wrap
+            if wrap_args:
+                env["DDBG_MOCK_WRAP_ARGS"] = " ".join(wrap_args)
+            elif wrap == "gamescope":
+                env["DDBG_MOCK_WRAP_ARGS"] = " ".join(DEFAULT_GAMESCOPE_ARGS)
             cmd = [sys.executable, "-c", MOCK_RUNNER_CODE, str(exe_path), *args]
         else:
             proton_script = proton["proton_script"]
@@ -619,6 +819,23 @@ class AgentState:
                 else:
                     base_cmd = [sys.executable, proton_script, proton_verb, str(exe_path), *args]
 
+            if wrap != "direct":
+                wrappers = detect_wrappers(self.steam_dir, mock=False)
+                wrapper_bin = wrappers.get(wrap)
+                if not wrapper_bin:
+                    raise FileNotFoundError(
+                        f"Wrapper {wrap!r} not found in container. "
+                        f"Install {wrap} or run with wrap='direct'."
+                    )
+                if wrap == "gamescope":
+                    gs_args = wrap_args if wrap_args else list(DEFAULT_GAMESCOPE_ARGS)
+                    base_cmd = [wrapper_bin, *gs_args, "--", *base_cmd]
+                elif wrap == "steam-runtime":
+                    if wrapper_bin.endswith("run.sh"):
+                        base_cmd = [wrapper_bin, *wrap_args, *base_cmd]
+                    else:
+                        base_cmd = [wrapper_bin, *wrap_args, "--", *base_cmd]
+
             if mode == "headless":
                 xvfb = shutil.which("xvfb-run")
                 if xvfb:
@@ -639,6 +856,8 @@ class AgentState:
             prefix=prefix,
             prefix_dir=prefix_dir,
             mode=mode,
+            wrap=wrap,
+            wrap_args=wrap_args,
             command=cmd,
             run_dir=run_dir,
             timeout=timeout,
@@ -669,9 +888,11 @@ class AgentState:
                 "proton": proton["name"],
                 "prefix": prefix,
                 "mode": mode,
+                "wrap": wrap,
+                "wrap_args": wrap_args,
                 "command": cmd,
             },
-            log_line=f"[dd-agent] run={run_id} pid={proc.pid} proton={proton['name']!r} exe={app}/{exe_rel}",
+            log_line=f"[dd-agent] run={run_id} pid={proc.pid} proton={proton['name']!r} wrap={wrap} exe={app}/{exe_rel}",
         )
 
         with self._runs_lock:
@@ -858,14 +1079,17 @@ class AgentState:
         self.kill_wineserver_for_prefix(record.prefix_dir, record.proton)
         return record.to_dict()
 
-    def kill_all_active(self) -> None:
+    def kill_all_active(self) -> list[str]:
         with self._runs_lock:
             active_ids = [rid for rid, r in self.runs.items() if r.status == "running"]
+        killed: list[str] = []
         for rid in active_ids:
             try:
                 self.kill_run(rid)
+                killed.append(rid)
             except Exception:
                 pass
+        return killed
 
 
 class AgentHTTPServer(ThreadingHTTPServer):
@@ -1077,6 +1301,63 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                     )
                     return
 
+                if method == "POST" and len(parts) == 4 and parts[3] == "upload-tar":
+                    raw_len = self.headers.get("Content-Length")
+                    if raw_len is None:
+                        raise ValueError("Content-Length header is required for upload-tar")
+                    content_length = int(raw_len)
+                    if content_length < 0:
+                        raise ValueError("Invalid Content-Length header")
+
+                    def _bump(n: int) -> None:
+                        self._body_bytes_read += n
+
+                    limited = _LimitedReader(self.rfile, content_length, on_read=_bump)
+                    file_count, total_bytes = extract_tar_stream_safe(limited, app_dir)
+                    # Drain any trailing tar zero-padding blocks cleanly so client sees no RST
+                    while limited.read(UPLOAD_CHUNK_SIZE):
+                        pass
+
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "app": app_name,
+                            "files": file_count,
+                            "total_bytes": total_bytes,
+                        },
+                    )
+                    return
+
+                if method == "POST" and len(parts) == 4 and parts[3] == "import-tar":
+                    body = self._read_json_body()
+                    rel_staging = str(body.get("staging_file") or "")
+                    cleanup = bool(body.get("cleanup", True))
+                    if not rel_staging:
+                        raise ValueError("'staging_file' is required")
+                    staging_root = detect_staging_dir(state.workspace)
+                    tar_path = resolve_safe_path(staging_root, rel_staging)
+                    if not tar_path.is_file():
+                        raise FileNotFoundError(f"Staging tar not found: {tar_path}")
+                    try:
+                        with tar_path.open("rb") as fh:
+                            file_count, total_bytes = extract_tar_stream_safe(fh, app_dir)
+                    finally:
+                        if cleanup:
+                            try:
+                                tar_path.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "app": app_name,
+                            "files": file_count,
+                            "total_bytes": total_bytes,
+                            "cleaned": cleanup,
+                        },
+                    )
+                    return
+
                 if method == "POST" and len(parts) == 4 and parts[3] == "delete-files":
                     body = self._read_json_body()
                     rel_paths = body.get("paths") or []
@@ -1111,6 +1392,11 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                         runs = [r.to_dict() for r in state.runs.values()]
                     runs.sort(key=lambda x: float(x["started_at"]), reverse=True)
                     self._send_json(HTTPStatus.OK, {"runs": runs})
+                    return
+
+                if method == "POST" and len(parts) == 3 and parts[2] == "kill-all":
+                    killed = state.kill_all_active()
+                    self._send_json(HTTPStatus.OK, {"killed": killed, "count": len(killed)})
                     return
 
                 run_id = parts[2]
@@ -1243,6 +1529,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--lan", action="store_true", help="Listen on 0.0.0.0 and enforce Bearer Token auth")
     parser.add_argument("--token", default=None, help="Explicit Bearer Token (auto-generated when --lan is set)")
     parser.add_argument(
+        "--allow-insecure-lan",
+        action="store_true",
+        help="Allow non-loopback bind without Bearer Token (not recommended)",
+    )
+    parser.add_argument(
         "--workspace",
         default=None,
         help="Workspace directory for apps/prefixes/runs (default: ~/.local/share/dd-bridge)",
@@ -1259,8 +1550,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
     bind = args.bind or ("0.0.0.0" if args.lan else "127.0.0.1")
+    is_lan = bool(args.lan or not _is_loopback_bind(bind))
     token = args.token
-    if args.lan and not token:
+    if is_lan and not token and not args.allow_insecure_lan:
         token = secrets.token_urlsafe(24)
 
     if args.workspace:
@@ -1271,7 +1563,7 @@ def main(argv: list[str] | None = None) -> int:
         workspace = Path.home() / ".local" / "share" / "dd-bridge"
 
     steam_dir = detect_steam_dir(args.steam_dir)
-    state = AgentState(workspace=workspace, steam_dir=steam_dir, token=token, mock=args.mock)
+    state = AgentState(workspace=workspace, steam_dir=steam_dir, token=token, mock=args.mock, lan_mode=is_lan)
     server = AgentHTTPServer((bind, args.port), state)
 
     atexit.register(state.kill_all_active)
@@ -1286,16 +1578,33 @@ def main(argv: list[str] | None = None) -> int:
         signal.signal(signal.SIGTERM, _handle_signal)
 
     protons = discover_protons(steam_dir, mock=args.mock)
+    wrappers = detect_wrappers(steam_dir, mock=args.mock)
     print(f"DroidDeck-PC-Bridge Agent v{AGENT_VERSION}", flush=True)
-    print(f"  Mode      : {'MOCK' if args.mock else 'DEVICE'}", flush=True)
+    print(f"  Mode      : {'MOCK' if args.mock else 'DEVICE'} ({'LAN' if is_lan else 'USB/Loopback'})", flush=True)
     print(f"  Listen    : http://{bind}:{args.port}", flush=True)
     print(f"  Workspace : {state.workspace}", flush=True)
     print(f"  Steam Dir : {steam_dir}", flush=True)
     print(f"  Protons   : {len(protons)} found", flush=True)
     for p in protons:
         print(f"    - {p['name']} ({p['proton_script']})", flush=True)
+    avail_wrappers = [f"{k}={v}" for k, v in wrappers.items() if v]
+    print(f"  Wrappers  : {', '.join(avail_wrappers) if avail_wrappers else 'none detected'}", flush=True)
     if token:
         print(f"  Auth Token: {token}", flush=True)
+        if is_lan:
+            lan_ips = detect_lan_ips()
+            if lan_ips:
+                urls = ", ".join(f"http://{ip}:{args.port}" for ip in lan_ips)
+                print(f"  LAN URLs  : {urls}", flush=True)
+                print(
+                    f"  PC Connect: ddbg connect http://{lan_ips[0]}:{args.port} --token {token}",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"  PC Connect: ddbg connect http://<device-ip>:{args.port} --token {token}",
+                    flush=True,
+                )
     else:
         print("  Auth      : disabled (loopback only)", flush=True)
     print("Ready. Press Ctrl+C to stop.", flush=True)

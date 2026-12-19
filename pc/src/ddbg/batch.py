@@ -43,6 +43,8 @@ class BatchCase:
     prefix: str = "default"
     mode: str = "gui"
     verb: str = "wine"
+    wrap: str = "direct"
+    wrap_args: list[str] = field(default_factory=list)
     presets: list[str] = field(default_factory=list)
     env: dict[str, str] = field(default_factory=dict)
     timeout: float = 15.0
@@ -280,6 +282,10 @@ def _load_manifest_file(
             str(overrides.get("mode") or entry.get("mode") or defaults.get("mode") or "gui")
         )
         verb = str(overrides.get("verb") or entry.get("verb") or defaults.get("verb") or "wine")
+        wrap = str(overrides.get("wrap") or entry.get("wrap") or defaults.get("wrap") or "direct").strip().lower()
+        if wrap not in ("direct", "gamescope", "steam-runtime"):
+            raise ValueError(f"Case {case_id!r} invalid wrap {wrap!r}; expected direct, gamescope, or steam-runtime")
+        wrap_args = _coerce_str_list(defaults.get("wrap_args")) + _coerce_str_list(entry.get("wrap_args"))
         proton = overrides.get("proton") or entry.get("proton") or defaults.get("proton")
         if proton is not None:
             proton = str(proton)
@@ -343,6 +349,8 @@ def _load_manifest_file(
                 prefix=prefix,
                 mode=mode,
                 verb=verb,
+                wrap=wrap,
+                wrap_args=wrap_args,
                 presets=presets,
                 env=env,
                 timeout=timeout,
@@ -399,6 +407,7 @@ def load_batch_spec(
     timeout: float | None = None,
     mode: str | None = None,
     verb: str | None = None,
+    wrap: str | None = None,
     proton: str | None = None,
     prefix: str | None = None,
     presets: Sequence[str] | None = None,
@@ -419,6 +428,8 @@ def load_batch_spec(
         overrides["mode"] = mode
     if verb is not None:
         overrides["verb"] = verb
+    if wrap is not None:
+        overrides["wrap"] = wrap
     if proton is not None:
         overrides["proton"] = proton
     if prefix is not None:
@@ -445,6 +456,9 @@ def load_batch_spec(
         if resolved_timeout <= 0:
             raise ValueError("timeout must be > 0")
         resolved_verb = verb or "wine"
+        resolved_wrap = (wrap or "direct").strip().lower()
+        if resolved_wrap not in ("direct", "gamescope", "steam-runtime"):
+            raise ValueError(f"Invalid wrap {resolved_wrap!r}; expected direct, gamescope, or steam-runtime")
         resolved_prefix = prefix or "default"
         resolved_presets = list(dict.fromkeys(presets or []))
         resolved_env = dict(env or {})
@@ -464,6 +478,7 @@ def load_batch_spec(
                     prefix=resolved_prefix.replace("{id}", case_id),
                     mode=resolved_mode,
                     verb=resolved_verb,
+                    wrap=resolved_wrap,
                     presets=list(resolved_presets),
                     env=dict(resolved_env),
                     timeout=resolved_timeout,
@@ -608,6 +623,8 @@ def _run_single_case(
                 prefix=case.prefix,
                 mode=case.mode,
                 verb=case.verb,
+                wrap=case.wrap,
+                wrap_args=case.wrap_args,
                 env=env_map,
                 timeout=case.timeout,
             )
@@ -661,6 +678,8 @@ def _run_single_case(
                 prefix=case.prefix,
                 mode=case.mode,
                 verb=case.verb,
+                wrap=case.wrap,
+                wrap_args=case.wrap_args,
                 env=env_map,
                 timeout=agent_guard_timeout,
             )

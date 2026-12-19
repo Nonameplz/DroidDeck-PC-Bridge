@@ -73,3 +73,16 @@ def test_vkd3d_d3d12_rule() -> None:
     assert "vkd3d_d3d12_error" in ids
     diag = next(d for d in diags if d.rule_id == "vkd3d_d3d12_error")
     assert any("--rendering-driver vulkan" in s for s in diag.suggestions)
+
+
+def test_prefix_arch_mismatch_c000007b() -> None:
+    log = "\n".join(
+        [
+            "0024:err:environ:run_wineboot failed to start wineboot c000007b",
+            "wine: could not load kernel32.dll, status c000007b",
+        ]
+    )
+    diags = analyze_text(log, exit_code=1, status="exited")
+    ids = {d.rule_id for d in diags}
+    assert "prefix_arch_mismatch" in ids
+    assert "missing_dll" not in ids

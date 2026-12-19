@@ -237,10 +237,10 @@ flowchart LR
   - 支持目录/多文件/通配符（`ddbg batch ./suite/*.exe`）及 YAML/JSON 测试清单（参考 `tests/fixtures/sample_batch.yaml`），支持按用例配置参数、预设、环境变量、Prefix 模板（`batch_{id}`）、超时、日志正则断言（`expect_patterns`/`forbid_patterns`）及判定策略（`exit_zero` 适用于 CLI、`stay_alive` 适用于 GUI/3D 程序），并支持 `--only`、`--fail-fast`、`--open`。
   - 对 `stay_alive` 类程序：在 PC 端监控稳定运行满阈值后，先调用 `adb exec-out screencap -p [-d <display_id>]` 保存运行期画面截图，再调用 `kill_run` 安全强杀并归档全量日志与自动归因结果（同时向 Agent 注入兜底超时防孤儿进程）。
   - 自动输出 **Markdown 报告**（`report.md`）、**自包含单文件 HTML 报告**（`report.html`，内嵌 Base64 截图缩略图与点击放大 Lightbox、状态筛选、关键字搜索、耗时统计、归因建议与错误片段折叠）及机器可读 `report.json`；补充 `tests/test_batch.py` 端到端测试。
-- [ ] **3.2 局域网安全模式与高级执行模式**
-  - 完善 `--lan` 模式：Agent 启动输出一次性随机 Token 与连接指引；PC 端支持 `ddbg connect <url> --token <token>` 切换无线调试。
-  - 大型目录（>500MB）同步加速：支持 `.tar` 流式打包传输，或可选 `adb push` 快速直传。
-  - 新增包装运行模式：支持通过容器内 `gamescope` 或 Steam Runtime 包装运行，覆盖依赖 Steam 合成器/运行时的 `.exe`。
+- [x] **3.2 局域网安全模式与高级执行模式**
+  - 完善 `--lan` 模式：Agent (`v0.2.0`) 绑定非回环地址时自动强制生成一次性 Bearer Token，探测并输出本机局域网 IP 与 PC 端一键 `ddbg connect http://<ip>:18080 --token <token>` 指引，并在 `/api/info` 回传 `lan_mode`/`lan_ips`/`wrappers`/`supports_tar_upload` 能力标志；同步新增 `POST /api/runs/kill-all` 与 `ddbg kill --all`。
+  - 大型目录同步加速：Agent 新增流式安全解压接口 `POST /api/apps/{app}/upload-tar`（拒绝路径穿越、绝对路径与软硬链接）及 `POST /api/apps/{app}/import-tar`；PC 端实现零临时文件精确 `Content-Length` PAX tar 流式打包，支持 `ddbg push --transport auto|files|tar|adb`（`auto` 针对 `≥20` 文件或 `≥64MB` 自动切 `.tar` 流，`adb` 走 `adb push` 到 `/sdcard/Download/DroidDeck-Bridge/.staging` 再本地高速解包）。
+  - 新增包装运行模式：Agent 自动探测容器内 `gamescope` 与 Steam Linux Runtime（`sniper`/`soldier`/`run.sh`），`POST /api/runs`、`ddbg run`、`ddbg batch` 与 MCP `ddbg_run` 统一支持 `--wrap direct|gamescope|steam-runtime` 与 `--wrap-arg`；补充 `tests/test_phase32.py` 端到端测试。
 - [ ] **3.3 Decky Loader 插件封装 (`decky-plugin/`)**
   - 将 `dd_agent.py` 封装为标准 Decky 插件，在 DroidDeck Game Mode 侧边栏直接提供：
     - 一键启动 / 停止联调服务

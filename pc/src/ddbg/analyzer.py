@@ -45,6 +45,10 @@ class Diagnostic:
 
 
 # --- Compiled patterns ---
+_RE_PREFIX_ARCH_MISMATCH = re.compile(
+    r"(?:could not load\s+kernel32\.dll,\s*status\s+c000007b|run_wineboot\s+failed to start wineboot\s+c000007b)",
+    re.IGNORECASE,
+)
 _RE_IMPORT_DLL = re.compile(
     r"(?:err:module:import_dll\s+Library|err:module:LdrInitializeThunk\s+\"|failed to load(?:\s+module)?|could not load)\s*['\"]?([A-Za-z0-9_.\-+]+\.dll)['\"]?",
     re.IGNORECASE,
@@ -115,6 +119,7 @@ def analyze_logs(
     dll_seen: dict[str, str] = {}
     dll_evidence: list[EvidenceLine] = []
     dll_line_numbers: set[int] = set()
+    arch_mismatch_evidence: list[EvidenceLine] = []
 
     dotnet_evidence: list[EvidenceLine] = []
     vulkan_evidence: list[EvidenceLine] = []
@@ -127,6 +132,12 @@ def analyze_logs(
     for idx, raw_line in enumerate(lines, start=1):
         line = raw_line.rstrip("\r\n")
         if not line:
+            continue
+
+        if _RE_PREFIX_ARCH_MISMATCH.search(line):
+            if len(arch_mismatch_evidence) < _MAX_EVIDENCE_PER_RULE:
+                arch_mismatch_evidence.append(EvidenceLine(idx, line))
+            dll_line_numbers.add(idx)
             continue
 
         matched_dll = False
@@ -171,6 +182,24 @@ def analyze_logs(
             and len(sync_evidence) < _MAX_EVIDENCE_PER_RULE
         ):
             sync_evidence.append(EvidenceLine(idx, line))
+
+    # 0. Prefix / Proton architecture mismatch (ARM64EC vs x86-64 FEX)
+    if arch_mismatch_evidence:
+        diagnostics.append(
+            Diagnostic(
+                rule_id="prefix_arch_mismatch",
+                severity="error",
+                category="runtime",
+                title="Wine Prefix 与 Proton 架构不匹配（0xc000007b）",
+                summary="检测到 `wineboot` / `kernel32.dll` 返回 `c000007b (STATUS_INVALID_IMAGE_FORMAT)`，通常是因为用 x86-64 (FEX) 版 Proton 复用了 ARM64EC 版 Proton 创建的 Prefix（或反之）。",
+                suggestions=[
+                    "若原本使用原生 ARM64EC 版 Proton，请在 Proton 下拉框切换回不带 `x86-64` 的版本（如 `DroidDeck-Proton 11-19.2`）。",
+                    "若确实需要使用 `x86-64` (FEX) 版 Proton，请为其新建独立 Prefix（如 `x64`）或重置当前 Prefix，切勿与 ARM64EC 共用同一 Prefix。",
+                ],
+                evidence=arch_mismatch_evidence,
+                tags=["c000007b", "prefix", "arm64ec", "fex"],
+            )
+        )
 
     # 1. Missing DLLs
     if dll_seen:

@@ -267,16 +267,19 @@ def create_mcp_server(
         png = screencap(adb_path, serial=serial)
         return Image(data=png, format="png")
 
-    @server.tool(description="Incrementally sync a local Windows .exe file or directory to a DroidDeck app using SHA256 diffing.")
-    def ddbg_push(local_path: str, app: str, clean: bool = False) -> dict[str, object]:
+    @server.tool(description="Incrementally sync a local Windows .exe file or directory to a DroidDeck app using SHA256 diffing (supports transport='auto'|'files'|'tar').")
+    def ddbg_push(local_path: str, app: str, clean: bool = False, transport: str = "auto") -> dict[str, object]:
         _require_writable("ddbg_push")
         src = Path(local_path).expanduser().resolve()
         if not src.exists():
             raise FileNotFoundError(f"Local path not found: {local_path}")
+        if transport not in ("auto", "files", "tar"):
+            raise ValueError("transport must be 'auto', 'files', or 'tar'")
         with _client() as client:
-            res = sync_app(client, app, src, clean=clean)
+            res = sync_app(client, app, src, clean=clean, transport=transport)  # type: ignore[arg-type]
         return {
             "app": app,
+            "transport_used": res.transport_used,
             "uploaded_files": res.uploaded_files,
             "uploaded_bytes": res.uploaded_bytes,
             "skipped_files": res.skipped_files,
@@ -299,6 +302,8 @@ def create_mcp_server(
         prefix: str = "default",
         mode: str = "gui",
         verb: str = "wine",
+        wrap: str = "direct",
+        wrap_args: list[str] | None = None,
         presets: list[str] | None = None,
         env: dict[str, str] | None = None,
         timeout: float | None = 60.0,
@@ -316,6 +321,8 @@ def create_mcp_server(
                 prefix=prefix,
                 mode=mode,
                 verb=verb,
+                wrap=wrap,
+                wrap_args=wrap_args or [],
                 env=env_map,
                 timeout=timeout,
             )

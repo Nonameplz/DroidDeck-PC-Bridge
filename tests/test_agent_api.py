@@ -37,6 +37,13 @@ def test_discover_protons_handles_spaces_and_ignores_non_proton_dirs(tmp_path: P
     dd_proton = compat / "DroidDeck-Proton 11-19.1"
     dd_proton.mkdir()
     (dd_proton / "proton").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+    # Newer ARM64EC DroidDeck-Proton + older x86-64 FEX build
+    dd_x64 = compat / "DroidDeck-Proton 11-19.1 x86-64"
+    dd_x64.mkdir()
+    (dd_x64 / "proton").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+    dd_new = compat / "DroidDeck-Proton 11-19.2"
+    dd_new.mkdir()
+    (dd_new / "proton").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
     # Secondary GE-Proton
     ge_proton = compat / "GE-Proton9-20"
     ge_proton.mkdir()
@@ -44,7 +51,12 @@ def test_discover_protons_handles_spaces_and_ignores_non_proton_dirs(tmp_path: P
 
     found = dd_agent.discover_protons(tmp_path, mock=False)
     names = [p["name"] for p in found]
-    assert names == ["DroidDeck-Proton 11-19.1", "GE-Proton9-20"]
+    assert names == [
+        "DroidDeck-Proton 11-19.2",
+        "DroidDeck-Proton 11-19.1",
+        "DroidDeck-Proton 11-19.1 x86-64",
+        "GE-Proton9-20",
+    ]
     assert Path(found[0]["proton_script"]).name == "proton"
 
 

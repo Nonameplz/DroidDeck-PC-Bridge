@@ -237,10 +237,11 @@ def push_file(
     local_path: Path,
     remote_path: str,
     serial: str | None = None,
+    timeout: float = 60.0,
 ) -> str:
     remote_dir = remote_path.rsplit("/", 1)[0]
     _run_adb(adb_path, ["shell", "mkdir", "-p", remote_dir], serial=serial)
-    proc = _run_adb(adb_path, ["push", str(local_path), remote_path], serial=serial, timeout=60.0)
+    proc = _run_adb(adb_path, ["push", str(local_path), remote_path], serial=serial, timeout=timeout)
     if proc.returncode != 0:
         raise AdbError(proc.stderr.strip() or proc.stdout.strip() or f"adb push {local_path} failed")
     return proc.stdout.strip()

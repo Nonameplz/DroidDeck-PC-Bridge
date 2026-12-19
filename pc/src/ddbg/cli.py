@@ -33,7 +33,15 @@ from ddbg.batch import BatchCase, CaseResult, load_batch_spec, run_batch_suite
 from ddbg.client import AgentAPIError, AgentClient, AgentConnectionError
 from ddbg.config import DEFAULT_CONFIG_PATH, DdbgConfig
 from ddbg.presets import list_presets, resolve_preset_env
-from ddbg.sync import compute_sync_plan, sanitize_app_name, scan_local_path
+from ddbg.sync import (
+    TransportMode,
+    build_streaming_tar,
+    choose_transport,
+    compute_sync_plan,
+    sanitize_app_name,
+    scan_local_path,
+    write_tar_file,
+)
 
 app = typer.Typer(
     name="ddbg",
@@ -267,6 +275,19 @@ def doctor(
             else:
                 table.add_row("Protons", "[yellow]NONE[/yellow]", f"None found under {info.get('steam_dir')}/compatibilitytools.d")
 
+            wrappers = info.get("wrappers")
+            if isinstance(wrappers, dict):
+                found_w = [f"{k} ({v})" for k, v in wrappers.items() if v]
+                if found_w:
+                    table.add_row("Wrappers", "[green]OK[/green]", ", ".join(found_w))
+                else:
+                    table.add_row("Wrappers", "[dim]NONE[/dim]", "gamescope / steam-runtime not detected (direct mode available)")
+
+            if info.get("lan_mode"):
+                lan_ips = info.get("lan_ips") or []
+                ip_text = ", ".join(str(ip) for ip in lan_ips) if isinstance(lan_ips, list) and lan_ips else "0.0.0.0"
+                table.add_row("LAN mode", "[cyan]ACTIVE[/cyan]", f"Auth enabled · IPs: {ip_text}")
+
             env_map = info.get("env") or {}
             if isinstance(env_map, dict):
                 disp = env_map.get("DISPLAY") or "-"
@@ -358,6 +379,13 @@ def push(
     path: Annotated[Path, typer.Argument(help="Local .exe file or directory to push.")],
     app_name: Annotated[Optional[str], typer.Option("--app", "-a", help="Target app name on device.")] = None,
     clean: Annotated[bool, typer.Option("--clean", help="Delete remote files that no longer exist locally.")] = False,
+    transport: Annotated[
+        str,
+        typer.Option(
+            "--transport",
+            help="Upload transport: auto (tar stream for >=20 files or >=64MB), files (per-file HTTP), tar (streaming .tar), or adb (direct adb push staging tar).",
+        ),
+    ] = "auto",
     no_adb: Annotated[bool, typer.Option("--no-adb", help="Skip automatic adb forward.")] = False,
     url: Annotated[Optional[str], typer.Option("--url", help="Override agent URL.")] = None,
     token: Annotated[Optional[str], typer.Option("--token", help="Override Bearer token.")] = None,
@@ -367,8 +395,13 @@ def push(
         err_console.print(f"[red]Path not found:[/red] {path}")
         raise typer.Exit(code=1)
 
+    req_transport = transport.strip().lower()
+    if req_transport not in ("auto", "files", "tar", "adb"):
+        err_console.print(f"[red]Invalid --transport {transport!r}; expected auto, files, tar, or adb.[/red]")
+        raise typer.Exit(code=2)
+
     resolved_name = app_name or sanitize_app_name(path.stem)
-    client, _cfg, _target_url = _build_client(url, token, no_adb=no_adb)
+    client, cfg, _target_url = _build_client(url, token, no_adb=no_adb)
     try:
         with client:
             local_files = scan_local_path(path)
@@ -382,20 +415,78 @@ def push(
                 )
                 return
 
+            supports_tar = True
+            if req_transport == "auto" and len(plan.to_upload) > 1:
+                try:
+                    supports_tar = bool(client.info().get("supports_tar_upload", False))
+                except Exception:
+                    supports_tar = False
+
+            selected_transport = choose_transport(
+                plan,
+                req_transport,  # type: ignore[arg-type]
+                supports_tar=supports_tar,
+            )
             total_bytes = sum(f.size for f in plan.to_upload)
-            with Progress(
-                SpinnerColumn(),
-                TextColumn("[progress.description]{task.description}"),
-                BarColumn(),
-                TextColumn("{task.completed}/{task.total} files"),
-                TransferSpeedColumn(),
-                console=console,
-            ) as progress:
-                task_id = progress.add_task(f"Syncing {resolved_name}", total=len(plan.to_upload))
-                for lf in plan.to_upload:
-                    progress.update(task_id, description=f"Uploading {lf.rel_path}")
-                    client.upload_file(resolved_name, lf.rel_path, lf.abs_path, sha256=lf.sha256)
-                    progress.advance(task_id)
+
+            if plan.to_upload:
+                if selected_transport == "tar":
+                    with Progress(
+                        SpinnerColumn(),
+                        TextColumn("[progress.description]{task.description}"),
+                        BarColumn(),
+                        TextColumn("{task.percentage:>3.0f}%"),
+                        TransferSpeedColumn(),
+                        console=console,
+                    ) as progress:
+                        tar_len, stream_factory = build_streaming_tar(plan.to_upload)
+                        task_id = progress.add_task(
+                            f"Streaming tar ({len(plan.to_upload)} files) -> {resolved_name}",
+                            total=tar_len,
+                        )
+
+                        def _tracked_stream():
+                            for chunk in stream_factory():
+                                progress.advance(task_id, len(chunk))
+                                yield chunk
+
+                        client.upload_tar_stream(resolved_name, _tracked_stream(), content_length=tar_len)
+                elif selected_transport == "adb":
+                    import tempfile
+                    import uuid
+
+                    adb_path = find_adb(cfg.adb_path)
+                    if not adb_path:
+                        err_console.print("[red]ADB not found.[/red] --transport adb requires a working adb binary.")
+                        raise typer.Exit(code=1)
+                    dev = pick_device(adb_path, cfg.serial)
+                    staging_name = f"{sanitize_app_name(resolved_name)}_{uuid.uuid4().hex[:8]}.tar"
+                    remote_tar = f"/sdcard/Download/DroidDeck-Bridge/.staging/{staging_name}"
+                    with tempfile.TemporaryDirectory(prefix="ddbg_adb_tar_") as td:
+                        local_tar = Path(td) / staging_name
+                        console.print(
+                            f"[cyan]Packing[/cyan] {len(plan.to_upload)} files ({_format_bytes(total_bytes)}) "
+                            f"into staging tar for direct ADB push..."
+                        )
+                        write_tar_file(plan.to_upload, local_tar)
+                        console.print(f"[cyan]ADB pushing[/cyan] -> {remote_tar} ({dev.serial})...")
+                        push_file(adb_path, local_tar, remote_tar, serial=dev.serial, timeout=600.0)
+                    console.print(f"[cyan]Extracting[/cyan] staging tar into {resolved_name} on device...")
+                    client.import_staging_tar(resolved_name, staging_name, cleanup=True)
+                else:
+                    with Progress(
+                        SpinnerColumn(),
+                        TextColumn("[progress.description]{task.description}"),
+                        BarColumn(),
+                        TextColumn("{task.completed}/{task.total} files"),
+                        TransferSpeedColumn(),
+                        console=console,
+                    ) as progress:
+                        task_id = progress.add_task(f"Syncing {resolved_name}", total=len(plan.to_upload))
+                        for lf in plan.to_upload:
+                            progress.update(task_id, description=f"Uploading {lf.rel_path}")
+                            client.upload_file(resolved_name, lf.rel_path, lf.abs_path, sha256=lf.sha256)
+                            progress.advance(task_id)
 
             deleted_count = 0
             if plan.to_delete:
@@ -403,11 +494,11 @@ def push(
                 deleted_count = len(deleted)
 
             console.print(
-                f"[green]Synced[/green] [bold]{resolved_name}[/bold]: "
+                f"[green]Synced[/green] [bold]{resolved_name}[/bold] via [cyan]{selected_transport}[/cyan]: "
                 f"uploaded {len(plan.to_upload)} ({_format_bytes(total_bytes)}), "
                 f"skipped {len(plan.skipped)}, deleted {deleted_count}."
             )
-    except (AgentConnectionError, AgentAPIError, ValueError) as exc:
+    except (AgentConnectionError, AgentAPIError, AdbError, ValueError) as exc:
         err_console.print(f"[red]Push failed:[/red] {exc}")
         raise typer.Exit(code=1)
 
@@ -422,6 +513,8 @@ def run(
     arg: Annotated[Optional[list[str]], typer.Option("--arg", help="Argument forwarded to the .exe (repeatable).")] = None,
     mode: Annotated[str, typer.Option("--mode", help="Display mode: gui or headless.")] = "gui",
     verb: Annotated[str, typer.Option("--verb", help="Runner mode: wine (default, direct Proton Wine with exact exit code & foreground wait), runinprefix, run, or waitforexitandrun.")] = "wine",
+    wrap: Annotated[str, typer.Option("--wrap", help="Execution wrapper: direct (default), gamescope, or steam-runtime.")] = "direct",
+    wrap_arg: Annotated[Optional[list[str]], typer.Option("--wrap-arg", help="Extra argument forwarded to the wrapper (repeatable, e.g. --wrap-arg -W --wrap-arg 1280).")] = None,
     timeout: Annotated[Optional[float], typer.Option("--timeout", "-t", help="Auto-kill timeout in seconds.")] = None,
     save_log: Annotated[Optional[Path], typer.Option("--save-log", help="Save full remote run log to local file after exit.")] = None,
     no_analyze: Annotated[bool, typer.Option("--no-analyze", help="Skip automatic diagnostic summary after run exits.")] = False,
@@ -458,13 +551,16 @@ def run(
                 prefix=prefix,
                 mode=mode,
                 verb=verb,
+                wrap=wrap,
+                wrap_args=wrap_arg or [],
                 env=env_map,
                 timeout=timeout,
             )
             run_id = str(meta["run_id"])
+            wrap_suffix = f" wrap={wrap}" if wrap != "direct" else ""
             console.print(
                 f"[bold cyan]Started run {run_id}[/bold cyan] "
-                f"proton=[bold]{meta.get('proton')}[/bold] prefix={prefix} mode={mode} pid={meta.get('pid')}"
+                f"proton=[bold]{meta.get('proton')}[/bold] prefix={prefix} mode={mode}{wrap_suffix} pid={meta.get('pid')}"
             )
 
             try:
@@ -661,6 +757,7 @@ def batch(
     timeout: Annotated[Optional[float], typer.Option("--timeout", "-t", help="Override timeout/stay-alive threshold in seconds.")] = None,
     mode: Annotated[Optional[str], typer.Option("--mode", help="Override display mode: gui or headless.")] = None,
     verb: Annotated[Optional[str], typer.Option("--verb", help="Override runner verb: wine, runinprefix, run, waitforexitandrun.")] = None,
+    wrap: Annotated[Optional[str], typer.Option("--wrap", help="Override execution wrapper: direct, gamescope, or steam-runtime.")] = None,
     proton: Annotated[Optional[str], typer.Option("--proton", "-p", help="Override Proton tool name.")] = None,
     prefix: Annotated[Optional[str], typer.Option("--prefix", help="Override Wine prefix name (supports {id} template).")] = None,
     preset: Annotated[Optional[list[str]], typer.Option("--preset", help="Append debug env preset (repeatable).")] = None,
@@ -684,6 +781,7 @@ def batch(
             timeout=timeout,
             mode=mode,
             verb=verb,
+            wrap=wrap,
             proton=proton,
             prefix=prefix,
             presets=preset,
@@ -821,17 +919,27 @@ def mcp(
 
 @app.command()
 def kill(
-    run_id: Annotated[str, typer.Argument(help="Run ID to terminate.")],
+    run_id: Annotated[Optional[str], typer.Argument(help="Run ID to terminate (omit when using --all).")] = None,
+    all_runs: Annotated[bool, typer.Option("--all", help="Terminate all currently active runs on the device.")] = False,
     no_adb: Annotated[bool, typer.Option("--no-adb")] = False,
     url: Annotated[Optional[str], typer.Option("--url")] = None,
     token: Annotated[Optional[str], typer.Option("--token")] = None,
 ) -> None:
-    """Terminate an active remote run and clean up its Wine/FEX process group."""
+    """Terminate an active remote run (or all active runs with --all) and clean up Wine/FEX."""
+    if not all_runs and not run_id:
+        err_console.print("[red]Provide a RUN_ID or pass --all.[/red]")
+        raise typer.Exit(code=2)
     client, _cfg, _target_url = _build_client(url, token, no_adb=no_adb)
     try:
         with client:
-            res = client.kill_run(run_id)
-        console.print(f"[yellow]Killed[/yellow] run {run_id} (status={res.get('status')}).")
+            if all_runs:
+                res = client.kill_all_runs()
+                killed = res.get("killed") or []
+                console.print(f"[yellow]Killed {len(killed)} active run(s)[/yellow]: {', '.join(str(x) for x in killed) or 'none'}")
+            else:
+                assert run_id is not None
+                res = client.kill_run(run_id)
+                console.print(f"[yellow]Killed[/yellow] run {run_id} (status={res.get('status')}).")
     except (AgentConnectionError, AgentAPIError) as exc:
         err_console.print(f"[red]Kill failed:[/red] {exc}")
         raise typer.Exit(code=1)

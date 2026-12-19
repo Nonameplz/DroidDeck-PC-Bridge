@@ -128,6 +128,43 @@ class AgentClient:
         )
         return resp.json()
 
+    def upload_tar_stream(
+        self,
+        app: str,
+        content: Iterator[bytes],
+        content_length: int,
+        timeout: float = 600.0,
+    ) -> dict[str, object]:
+        encoded_app = urllib.parse.quote(app, safe="")
+        headers = {
+            "Content-Type": "application/x-tar",
+            "Content-Length": str(content_length),
+        }
+        resp = self._request(
+            "POST",
+            f"/api/apps/{encoded_app}/upload-tar",
+            headers=headers,
+            content=content,
+            timeout=httpx.Timeout(timeout, connect=5.0),
+        )
+        return resp.json()
+
+    def import_staging_tar(
+        self,
+        app: str,
+        staging_file: str,
+        cleanup: bool = True,
+        timeout: float = 600.0,
+    ) -> dict[str, object]:
+        encoded_app = urllib.parse.quote(app, safe="")
+        resp = self._request(
+            "POST",
+            f"/api/apps/{encoded_app}/import-tar",
+            json={"staging_file": staging_file, "cleanup": cleanup},
+            timeout=httpx.Timeout(timeout, connect=5.0),
+        )
+        return resp.json()
+
     def delete_files(self, app: str, paths: list[str]) -> list[str]:
         encoded_app = urllib.parse.quote(app, safe="")
         data = self._request(
@@ -150,6 +187,8 @@ class AgentClient:
         prefix: str = "default",
         mode: str = "gui",
         verb: str = "wine",
+        wrap: str = "direct",
+        wrap_args: list[str] | None = None,
         env: dict[str, str] | None = None,
         timeout: float | None = None,
     ) -> dict[str, object]:
@@ -160,6 +199,8 @@ class AgentClient:
             "prefix": prefix,
             "mode": mode,
             "verb": verb,
+            "wrap": wrap,
+            "wrap_args": wrap_args or [],
             "env": env or {},
         }
         if proton:
@@ -180,6 +221,9 @@ class AgentClient:
 
     def kill_run(self, run_id: str) -> dict[str, object]:
         return self._request("POST", f"/api/runs/{urllib.parse.quote(run_id, safe='')}/kill").json()
+
+    def kill_all_runs(self) -> dict[str, object]:
+        return self._request("POST", "/api/runs/kill-all").json()
 
     def stream_run(self, run_id: str, after: int = 0) -> Iterator[SSEEvent]:
         params = {"after": str(after)} if after > 0 else None
