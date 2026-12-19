@@ -50,10 +50,12 @@ app = typer.Typer(
 )
 prefix_app = typer.Typer(help="Manage isolated Wine/Proton prefixes on the device.", no_args_is_help=True)
 apps_app = typer.Typer(help="Inspect or remove uploaded apps on the device.", no_args_is_help=True)
+profile_app = typer.Typer(help="Manage saved Exe Launcher profiles on the DroidDeck device.", no_args_is_help=True)
 config_app = typer.Typer(help="View or update local ddbg configuration.", no_args_is_help=True)
 
 app.add_typer(prefix_app, name="prefix")
 app.add_typer(apps_app, name="apps")
+app.add_typer(profile_app, name="profile")
 app.add_typer(config_app, name="config")
 
 console = Console()
@@ -1102,6 +1104,136 @@ def prefix_rm(
         console.print(f"[green]Deleted prefix[/green] {name}")
     except (AgentConnectionError, AgentAPIError) as exc:
         err_console.print(f"[red]Failed to delete prefix:[/red] {exc}")
+        raise typer.Exit(code=1)
+
+
+@profile_app.command("list")
+def profile_list(
+    no_adb: Annotated[bool, typer.Option("--no-adb")] = False,
+    url: Annotated[Optional[str], typer.Option("--url")] = None,
+    token: Annotated[Optional[str], typer.Option("--token")] = None,
+) -> None:
+    """List saved Exe Launcher profiles on the DroidDeck device."""
+    client, _cfg, _target_url = _build_client(url, token, no_adb=no_adb)
+    try:
+        with client:
+            items = client.list_profiles()
+        table = Table(title="DroidDeck Launcher Profiles")
+        table.add_column("ID", style="cyan")
+        table.add_column("Name", style="bold")
+        table.add_column("Target")
+        table.add_column("Proton")
+        table.add_column("Args")
+        for item in items:
+            tgt = str(item.get("exe_path") or f"{item.get('app')}/{item.get('exe')}")
+            args_str = " ".join(str(a) for a in (item.get("args") or []))
+            table.add_row(
+                str(item.get("id")),
+                str(item.get("name")),
+                tgt,
+                str(item.get("proton") or "default"),
+                args_str or "-",
+            )
+        console.print(table)
+    except (AgentConnectionError, AgentAPIError) as exc:
+        err_console.print(f"[red]Failed to list profiles:[/red] {exc}")
+        raise typer.Exit(code=1)
+
+
+@profile_app.command("save")
+def profile_save(
+    target: Annotated[str, typer.Argument(help="Target '<app>/<exe>' or device local absolute path '/path/to/app.exe'.")],
+    name: Annotated[Optional[str], typer.Option("--name", "-n", help="Display name in DroidDeck Launcher.")] = None,
+    profile_id: Annotated[Optional[str], typer.Option("--id", help="Explicit profile ID (optional).")] = None,
+    proton: Annotated[Optional[str], typer.Option("--proton", "-p")] = None,
+    prefix: Annotated[str, typer.Option("--prefix")] = "default",
+    preset: Annotated[Optional[list[str]], typer.Option("--preset")] = None,
+    env: Annotated[Optional[list[str]], typer.Option("--env", "-e")] = None,
+    arg: Annotated[Optional[list[str]], typer.Option("--arg")] = None,
+    mode: Annotated[str, typer.Option("--mode")] = "gui",
+    verb: Annotated[str, typer.Option("--verb")] = "wine",
+    wrap: Annotated[str, typer.Option("--wrap")] = "direct",
+    wrap_arg: Annotated[Optional[list[str]], typer.Option("--wrap-arg")] = None,
+    notes: Annotated[str, typer.Option("--notes")] = "",
+    no_adb: Annotated[bool, typer.Option("--no-adb")] = False,
+    url: Annotated[Optional[str], typer.Option("--url")] = None,
+    token: Annotated[Optional[str], typer.Option("--token")] = None,
+) -> None:
+    """Save a verified launch configuration to the on-device DroidDeck Exe Launcher."""
+    try:
+        env_map = resolve_preset_env(preset or [], _parse_env_items(env or []))
+    except ValueError as exc:
+        err_console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=2)
+
+    payload: dict[str, object] = {
+        "name": name or "",
+        "args": arg or [],
+        "proton": proton,
+        "prefix": prefix,
+        "mode": mode,
+        "verb": verb,
+        "wrap": wrap,
+        "wrap_args": wrap_arg or [],
+        "presets": preset or [],
+        "env": env_map,
+        "notes": notes,
+    }
+    if profile_id:
+        payload["id"] = profile_id
+    if target.startswith("/") or target.startswith("~"):
+        payload["exe_path"] = target
+    elif "/" in target.replace("\\", "/"):
+        a, e = target.replace("\\", "/").lstrip("/").split("/", 1)
+        payload["app"] = a
+        payload["exe"] = e
+    else:
+        err_console.print("[red]Target must be '<app>/<exe>' or an absolute device path.[/red]")
+        raise typer.Exit(code=2)
+
+    client, _cfg, _target_url = _build_client(url, token, no_adb=no_adb)
+    try:
+        with client:
+            saved = client.save_profile(payload)
+        console.print(f"[green]Saved launcher profile[/green] [bold]{saved.get('name')}[/bold] (id={saved.get('id')})")
+    except (AgentConnectionError, AgentAPIError) as exc:
+        err_console.print(f"[red]Failed to save profile:[/red] {exc}")
+        raise typer.Exit(code=1)
+
+
+@profile_app.command("launch")
+def profile_launch(
+    profile_id: Annotated[str, typer.Argument(help="Saved profile ID to launch.")],
+    no_adb: Annotated[bool, typer.Option("--no-adb")] = False,
+    url: Annotated[Optional[str], typer.Option("--url")] = None,
+    token: Annotated[Optional[str], typer.Option("--token")] = None,
+) -> None:
+    """Launch a saved profile on the DroidDeck device."""
+    client, _cfg, _target_url = _build_client(url, token, no_adb=no_adb)
+    try:
+        with client:
+            res = client.launch_profile(profile_id)
+        console.print(f"[green]Launched profile[/green] {profile_id} (run_id={res.get('run_id')}, pid={res.get('pid')})")
+    except (AgentConnectionError, AgentAPIError) as exc:
+        err_console.print(f"[red]Failed to launch profile:[/red] {exc}")
+        raise typer.Exit(code=1)
+
+
+@profile_app.command("rm")
+def profile_rm(
+    profile_id: Annotated[str, typer.Argument(help="Saved profile ID to delete.")],
+    no_adb: Annotated[bool, typer.Option("--no-adb")] = False,
+    url: Annotated[Optional[str], typer.Option("--url")] = None,
+    token: Annotated[Optional[str], typer.Option("--token")] = None,
+) -> None:
+    """Delete a saved launcher profile from the DroidDeck device."""
+    client, _cfg, _target_url = _build_client(url, token, no_adb=no_adb)
+    try:
+        with client:
+            client.delete_profile(profile_id)
+        console.print(f"[green]Deleted profile[/green] {profile_id}")
+    except (AgentConnectionError, AgentAPIError) as exc:
+        err_console.print(f"[red]Failed to delete profile:[/red] {exc}")
         raise typer.Exit(code=1)
 
 

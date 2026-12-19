@@ -184,7 +184,7 @@ def test_desktop_app_controller_and_web_backend(tmp_path: Path) -> None:
         # HTML control page served cleanly
         page = httpx.get(f"{ui_url}/")
         assert page.status_code == 200
-        assert "DroidDeck-PC-Bridge" in page.text
+        assert "DroidDeck 联调助手" in page.text
 
         # Start in LAN mode on ephemeral port via WebApp API
         r_start = httpx.post(f"{ui_url}/ui/start", json={"mode": "lan", "port": 0})
@@ -216,9 +216,111 @@ def test_desktop_app_controller_and_web_backend(tmp_path: Path) -> None:
         # Kill all and stop
         r_kill = httpx.post(f"{ui_url}/ui/kill-all")
         assert r_kill.status_code == 200
+
+        # Exe Launcher: save local profile via desktop WebApp, launch, create desktop shortcut, foreground run
+        local_exe = tmp_path / "my_game.exe"
+        local_exe.write_bytes(b"MZ-local-game")
+        r_save = httpx.post(
+            f"{ui_url}/ui/profiles/save",
+            json={
+                "name": "My Game",
+                "exe_path": str(local_exe),
+                "args": ["--exit-code", "0"],
+                "notes": "Verified on Turnip",
+            },
+        )
+        assert r_save.status_code == 200
+        saved_prof = r_save.json()["saved_profile"]
+        pid = saved_prof["id"]
+        assert pid == "My_Game"
+
+        # Desktop shortcut creation
+        desk_dir = tmp_path / "Desktop"
+        menu_dir = tmp_path / "applications"
+        sc_res = ctrl.create_desktop_shortcut(pid, desktop_dir=desk_dir, apps_menu_dir=menu_dir)
+        sc_file = Path(sc_res["shortcut_path"])
+        assert sc_file.is_file()
+        sc_text = sc_file.read_text(encoding="utf-8")
+        assert f"--launch {pid}" in sc_text
+        assert "Name=My Game" in sc_text
+
+        # Direct foreground launch (--launch mode)
+        exit_code = ctrl.run_profile_foreground(pid)
+        assert exit_code == 0
+
+        # Launch & stop via WebApp API
+        r_l = httpx.post(f"{ui_url}/ui/profiles/launch", json={"id": pid})
+        assert r_l.status_code == 200
+        assert r_l.json()["launched_run"]["app"] == "local"
+
+        r_del = httpx.post(f"{ui_url}/ui/profiles/delete", json={"id": pid})
+        assert r_del.status_code == 200
+        assert all(p["id"] != pid for p in r_del.json()["profiles"])
+
         r_stop = httpx.post(f"{ui_url}/ui/stop")
         assert r_stop.json()["running"] is False
     finally:
         ctrl.stop()
         web_srv.shutdown()
         web_srv.server_close()
+
+
+def test_cli_and_agent_profiles_api(tmp_path: Path) -> None:
+    import threading
+    from typer.testing import CliRunner
+    from agent import dd_agent
+    from ddbg.cli import app as cli_app
+
+    state = dd_agent.AgentState(
+        workspace=tmp_path / "ws",
+        steam_dir=tmp_path / "steam",
+        token=None,
+        mock=True,
+    )
+    srv = dd_agent.AgentHTTPServer(("127.0.0.1", 0), state)
+    url = f"http://127.0.0.1:{srv.server_address[1]}"
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    cli_runner = CliRunner()
+
+    try:
+        exe = tmp_path / "clicker.exe"
+        exe.write_bytes(b"MZ-clicker")
+        with AgentClient(url) as client:
+            sync_app(client, "app_clicker", exe)
+
+        r1 = cli_runner.invoke(
+            cli_app,
+            [
+                "profile",
+                "save",
+                "app_clicker/clicker.exe",
+                "--name",
+                "ClickerConquest",
+                "--arg",
+                "--rendering-driver",
+                "--arg",
+                "vulkan",
+                "--notes",
+                "Godot Vulkan OK",
+                "--no-adb",
+                "--url",
+                url,
+            ],
+        )
+        assert r1.exit_code == 0, r1.output
+        assert "ClickerConquest" in r1.output
+
+        r2 = cli_runner.invoke(cli_app, ["profile", "list", "--no-adb", "--url", url])
+        assert r2.exit_code == 0, r2.output
+        assert "ClickerConque" in r2.output
+        assert "vulkan" in r2.output
+
+        r3 = cli_runner.invoke(cli_app, ["profile", "launch", "ClickerConquest", "--no-adb", "--url", url])
+        assert r3.exit_code == 0, r3.output
+        assert "Launched profile" in r3.output
+
+        r4 = cli_runner.invoke(cli_app, ["profile", "rm", "ClickerConquest", "--no-adb", "--url", url])
+        assert r4.exit_code == 0, r4.output
+    finally:
+        srv.shutdown()
+        srv.server_close()

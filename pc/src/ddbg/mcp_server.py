@@ -440,6 +440,65 @@ def create_mcp_server(
             return {"ok": True, "action": act, "keycode": kc}
         raise ValueError(f"Unsupported input action: {action!r}")
 
+    @server.tool(
+        description="List saved Exe Launcher profiles stored on the DroidDeck device (visible directly in the DroidDeck Desktop Launcher App)."
+    )
+    def ddbg_list_profiles() -> list[dict[str, object]]:
+        with _client() as client:
+            return client.list_profiles()
+
+    @server.tool(
+        description=(
+            "Save a verified working Proton/Wine launch recipe to the DroidDeck on-device Exe Launcher "
+            "so the user can launch this .exe directly from DroidDeck desktop without a PC."
+        )
+    )
+    def ddbg_save_profile(
+        name: str,
+        app: str | None = None,
+        exe: str | None = None,
+        exe_path: str | None = None,
+        args: list[str] | None = None,
+        proton: str | None = None,
+        prefix: str = "default",
+        mode: str = "gui",
+        verb: str = "wine",
+        wrap: str = "direct",
+        wrap_args: list[str] | None = None,
+        presets: list[str] | None = None,
+        env: dict[str, str] | None = None,
+        notes: str = "",
+        profile_id: str | None = None,
+    ) -> dict[str, object]:
+        _require_writable("ddbg_save_profile")
+        resolved_env = resolve_preset_env(presets or [], env or {})
+        payload: dict[str, object] = {
+            "name": name,
+            "app": app,
+            "exe": exe,
+            "exe_path": exe_path,
+            "args": args or [],
+            "proton": proton,
+            "prefix": prefix,
+            "mode": mode,
+            "verb": verb,
+            "wrap": wrap,
+            "wrap_args": wrap_args or [],
+            "presets": presets or [],
+            "env": resolved_env,
+            "notes": notes,
+        }
+        if profile_id:
+            payload["id"] = profile_id
+        with _client() as client:
+            return client.save_profile(payload)
+
+    @server.tool(description="Launch a saved Exe Launcher profile on the DroidDeck device by its profile_id.")
+    def ddbg_launch_profile(profile_id: str) -> dict[str, object]:
+        _require_writable("ddbg_launch_profile")
+        with _client() as client:
+            return client.launch_profile(profile_id)
+
     return server
 
 

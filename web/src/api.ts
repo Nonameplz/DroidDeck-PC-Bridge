@@ -3,6 +3,7 @@ import type {
   AppItem,
   AppManifest,
   Diagnostic,
+  LauncherProfile,
   LocalStatus,
   PrefixItem,
   RunRecord,
@@ -126,6 +127,44 @@ export function startRun(payload: {
 export function killRun(runId: string): Promise<RunRecord> {
   return jsonFetch<RunRecord>(`/api/runs/${encodeURIComponent(runId)}/kill`, {
     method: "POST",
+  });
+}
+
+export async function fetchProfiles(): Promise<LauncherProfile[]> {
+  try {
+    const data = await jsonFetch<{ profiles: LauncherProfile[] }>("/api/profiles");
+    return data.profiles ?? [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveProfile(payload: {
+  id?: string;
+  name: string;
+  app?: string | null;
+  exe?: string | null;
+  exe_path?: string | null;
+  args: string[];
+  proton?: string | null;
+  prefix: string;
+  mode: string;
+  verb: string;
+  wrap?: string;
+  presets: string[];
+  env: Record<string, string>;
+  notes?: string;
+}): Promise<LauncherProfile> {
+  return jsonFetch<LauncherProfile>("/api/profiles", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteProfile(profileId: string): Promise<{ deleted: string }> {
+  return jsonFetch(`/api/profiles/${encodeURIComponent(profileId)}`, {
+    method: "DELETE",
   });
 }
 

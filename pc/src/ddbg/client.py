@@ -284,3 +284,27 @@ class AgentClient:
 
     def delete_prefix(self, name: str) -> dict[str, object]:
         return self._request("DELETE", f"/api/prefixes/{urllib.parse.quote(name, safe='')}").json()
+
+    def list_profiles(self) -> list[dict[str, object]]:
+        data = self._request("GET", "/api/profiles").json()
+        return list(data.get("profiles") or [])
+
+    def get_profile(self, profile_id: str) -> dict[str, object]:
+        return self._request("GET", f"/api/profiles/{urllib.parse.quote(profile_id, safe='')}").json()
+
+    def save_profile(self, payload: dict[str, object]) -> dict[str, object]:
+        return self._request("POST", "/api/profiles", json=payload).json()
+
+    def delete_profile(self, profile_id: str) -> dict[str, object]:
+        return self._request("DELETE", f"/api/profiles/{urllib.parse.quote(profile_id, safe='')}").json()
+
+    def launch_profile(
+        self,
+        profile_id: str,
+        overrides: dict[str, object] | None = None,
+    ) -> dict[str, object]:
+        return self._request(
+            "POST",
+            f"/api/profiles/{urllib.parse.quote(profile_id, safe='')}/launch",
+            json=overrides or {},
+        ).json()

@@ -35,6 +35,19 @@ if [[ -z "${AGENT_SRC}" || -z "${APP_SRC}" ]]; then
   exit 1
 fi
 
+# Stop any older running dd_bridge_app.py / dd_agent.py so port 18080 is freed cleanly
+python3 - <<'PY' 2>/dev/null || true
+import urllib.request
+try:
+    req = urllib.request.Request("http://127.0.0.1:18088/ui/shutdown", method="POST", data=b"{}")
+    urllib.request.urlopen(req, timeout=1).read()
+except Exception:
+    pass
+PY
+pkill -f "dd_bridge_app\.py" 2>/dev/null || true
+pkill -f "dd_agent\.py" 2>/dev/null || true
+sleep 1
+
 mkdir -p "${APP_HOME}" "${DESKTOP_DIR}" "${APPS_MENU_DIR}"
 cp "${AGENT_SRC}" "${APP_HOME}/dd_agent.py"
 cp "${APP_SRC}" "${APP_HOME}/dd_bridge_app.py"

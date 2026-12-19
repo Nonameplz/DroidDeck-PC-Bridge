@@ -5,6 +5,7 @@ import type {
   AppManifest,
   DebugPreset,
   EnvRow,
+  LauncherProfile,
   PrefixItem,
   RunRecord,
 } from "../types";
@@ -27,6 +28,7 @@ interface SidebarProps {
   selectedPresets: string[];
   envRows: EnvRow[];
   runs: RunRecord[];
+  profiles: LauncherProfile[];
   activeRunId: string | null;
   isRunning: boolean;
   starting?: boolean;
@@ -49,6 +51,9 @@ interface SidebarProps {
   onStartRun: () => void;
   onKillRun: () => void;
   onInspectRun: (run: RunRecord) => void;
+  onSaveProfile: (name: string, notes: string) => void;
+  onLoadProfile: (profile: LauncherProfile) => void;
+  onDeleteProfile: (profileId: string) => void;
 }
 
 interface FileSystemEntryLike {
@@ -111,6 +116,9 @@ export function Sidebar(props: SidebarProps) {
   const [uploadAppName, setUploadAppName] = useState("");
   const [newPrefixName, setNewPrefixName] = useState("");
   const [dragOver, setDragOver] = useState(false);
+  const [saveBoxOpen, setSaveBoxOpen] = useState(false);
+  const [profileName, setProfileName] = useState("");
+  const [profileNotes, setProfileNotes] = useState("");
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -495,7 +503,92 @@ export function Sidebar(props: SidebarProps) {
               {props.starting ? "正在准备虚拟屏并启动..." : "▶ 启动运行"}
             </button>
           )}
+          <button
+            className="btn btn-secondary"
+            disabled={!props.agentInfo || !props.selectedApp || !props.selectedExe}
+            title="将当前调通的 Proton / Prefix / 参数 / 环境变量保存到手机桌面启动器"
+            onClick={() => {
+              if (!saveBoxOpen) {
+                const defaultName = props.selectedExe.split("/").pop()?.replace(/\.exe$/i, "") || props.selectedApp;
+                setProfileName(defaultName);
+                setProfileNotes("");
+              }
+              setSaveBoxOpen((v) => !v);
+            }}
+          >
+            📌 存到手机
+          </button>
         </div>
+
+        {saveBoxOpen && (
+          <div className="field mt-sm" style={{ padding: "8px", border: "1px solid var(--border)", borderRadius: "8px" }}>
+            <div className="label">保存到手机「DroidDeck 联调助手」启动器</div>
+            <input
+              className="input mt-xs"
+              placeholder="应用显示名称（如 ClickerConquest）"
+              value={profileName}
+              onChange={(e) => setProfileName(e.target.value)}
+            />
+            <input
+              className="input mt-xs"
+              placeholder="备注（可选，如 Godot Vulkan 无闪烁）"
+              value={profileNotes}
+              onChange={(e) => setProfileNotes(e.target.value)}
+            />
+            <div className="row gap-xs mt-xs">
+              <button
+                className="btn btn-xs btn-primary flex-1"
+                onClick={() => {
+                  props.onSaveProfile(profileName.trim() || props.selectedApp, profileNotes.trim());
+                  setSaveBoxOpen(false);
+                }}
+              >
+                确认保存
+              </button>
+              <button className="btn btn-xs btn-ghost" onClick={() => setSaveBoxOpen(false)}>
+                取消
+              </button>
+            </div>
+          </div>
+        )}
+      </section>
+
+      {/* 3.5 Saved Launcher Profiles */}
+      <section className="card">
+        <div className="card-title">手机启动器配置 ({props.profiles.length})</div>
+        {props.profiles.length === 0 ? (
+          <div className="muted-text">调试通过后点上方「📌 存到手机」，即可在 DroidDeck 桌面一键启动。</div>
+        ) : (
+          <div className="runs-list">
+            {props.profiles.map((p) => (
+              <div key={p.id} className="run-item" style={{ cursor: "default" }}>
+                <div className="run-item-top">
+                  <span className="run-target">{p.name}</span>
+                  <div className="row gap-xs">
+                    <button
+                      className="btn btn-xs btn-secondary"
+                      title="载入此配置到上方运行表单"
+                      onClick={() => props.onLoadProfile(p)}
+                    >
+                      载入
+                    </button>
+                    <button
+                      className="btn btn-xs btn-danger-ghost"
+                      title="从手机启动器删除"
+                      onClick={() => props.onDeleteProfile(p.id)}
+                    >
+                      ×
+                    </button>
+                  </div>
+                </div>
+                <div className="run-item-sub">
+                  {p.exe_path || `${p.app}/${p.exe}`} · {p.proton || "默认 Proton"}
+                  {p.args.length > 0 ? ` · ${p.args.join(" ")}` : ""}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
       </section>
 
       {/* 4. Recent runs */}

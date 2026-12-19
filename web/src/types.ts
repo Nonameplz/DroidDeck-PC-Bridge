@@ -141,3 +141,24 @@ export interface UploadBatchResult {
   total_bytes: number;
   file_count: number;
 }
+
+export interface LauncherProfile {
+  id: string;
+  name: string;
+  app: string | null;
+  exe: string | null;
+  exe_path: string | null;
+  args: string[];
+  proton: string | null;
+  prefix: string;
+  mode: string;
+  verb: string;
+  wrap: string;
+  wrap_args: string[];
+  presets: string[];
+  env: Record<string, string>;
+  notes: string;
+  created_at?: number;
+  updated_at?: number;
+  last_run_at?: number | null;
+}

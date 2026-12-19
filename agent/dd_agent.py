@@ -33,7 +33,7 @@ import time
 import urllib.parse
 import uuid
 
-AGENT_VERSION = "0.2.0"
+AGENT_VERSION = "0.3.0"
 DEFAULT_GAMESCOPE_ARGS = ("-W", "1280", "-H", "720", "--force-grab-cursor")
 SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 RING_BUFFER_LIMIT = 5000
@@ -533,6 +533,7 @@ class AgentState:
         self.prefixes_dir = self.workspace / "prefixes"
         self.runs_dir = self.workspace / "runs"
         self.snapshot_path = self.workspace / "env_snapshot.json"
+        self.profiles_path = self.workspace / "profiles.json"
         for d in (self.workspace, self.apps_dir, self.prefixes_dir, self.runs_dir):
             d.mkdir(parents=True, exist_ok=True)
 
@@ -547,6 +548,7 @@ class AgentState:
         self._snapshot_lock = threading.Lock()
         self._snapshot_mtime: float | None = None
         self.env_snapshot: dict[str, str] = self._load_snapshot()
+        self._profiles_lock = threading.Lock()
 
     def _load_snapshot(self) -> dict[str, str]:
         if not self.snapshot_path.is_file():
@@ -622,8 +624,170 @@ class AgentState:
             "env": env_summary,
             "env_snapshot_loaded": bool(snapshot),
             "env_snapshot_keys": len(snapshot),
+            "profiles_count": len(self.list_profiles()),
             "active_runs": active,
         }
+
+    def _read_profiles_unlocked(self) -> dict[str, dict[str, object]]:
+        if not self.profiles_path.is_file():
+            return {}
+        try:
+            raw = json.loads(self.profiles_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return {str(k): dict(v) for k, v in raw.items() if isinstance(v, dict)}
+        except (OSError, ValueError):
+            pass
+        return {}
+
+    def _write_profiles_unlocked(self, data: dict[str, dict[str, object]]) -> None:
+        tmp = self.profiles_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, self.profiles_path)
+
+    def list_profiles(self) -> list[dict[str, object]]:
+        with self._profiles_lock:
+            items = list(self._read_profiles_unlocked().values())
+        items.sort(key=lambda p: float(p.get("updated_at") or 0), reverse=True)
+        return items
+
+    def get_profile(self, profile_id: str) -> dict[str, object]:
+        pid = validate_segment_name(profile_id, "profile_id")
+        with self._profiles_lock:
+            data = self._read_profiles_unlocked()
+            if pid not in data:
+                raise KeyError(f"Profile not found: {pid}")
+            return dict(data[pid])
+
+    def save_profile(self, body: dict[str, object]) -> dict[str, object]:
+        raw_name = str(body.get("name") or "").strip()
+        raw_id = str(body.get("id") or "").strip()
+        raw_exe_path = str(body.get("exe_path") or "").strip() or None
+        raw_app = str(body.get("app") or "").strip() or None
+        raw_exe = str(body.get("exe") or "").strip() or None
+
+        if raw_exe_path:
+            p = Path(raw_exe_path).expanduser()
+            if not raw_name:
+                raw_name = p.stem
+            if not raw_exe:
+                raw_exe = p.name
+            if not raw_app:
+                raw_app = "local"
+        else:
+            if not raw_app or not raw_exe:
+                raise ValueError("Profile requires either ('app' and 'exe') or 'exe_path'")
+            validate_segment_name(raw_app, "app")
+            if not raw_name:
+                raw_name = Path(raw_exe).stem
+
+        if not raw_id:
+            cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_name).strip("._-")
+            if cleaned and SAFE_NAME_RE.match(cleaned):
+                raw_id = cleaned[:64]
+            else:
+                digest = hashlib.sha256(f"{raw_name}:{raw_app}:{raw_exe}:{raw_exe_path}".encode("utf-8", errors="ignore")).hexdigest()[:8]
+                raw_id = f"prof_{digest}"
+        pid = validate_segment_name(raw_id, "profile_id")
+
+        raw_args = body.get("args") or []
+        if not isinstance(raw_args, list):
+            raise ValueError("'args' must be a list of strings")
+        args = [str(a) for a in raw_args]
+
+        raw_wrap_args = body.get("wrap_args") or []
+        if not isinstance(raw_wrap_args, list):
+            raise ValueError("'wrap_args' must be a list of strings")
+        wrap_args = [str(a) for a in raw_wrap_args]
+
+        raw_env = body.get("env") or {}
+        if not isinstance(raw_env, dict):
+            raise ValueError("'env' must be an object")
+        env = {str(k): str(v) for k, v in raw_env.items()}
+
+        raw_presets = body.get("presets") or []
+        if not isinstance(raw_presets, list):
+            raise ValueError("'presets' must be a list of strings")
+        presets = [str(x) for x in raw_presets]
+
+        prefix = validate_segment_name(str(body.get("prefix") or "default"), "prefix")
+        mode = str(body.get("mode") or "gui").lower()
+        if mode not in ("gui", "headless"):
+            raise ValueError("mode must be 'gui' or 'headless'")
+        verb = str(body.get("verb") or "wine").lower()
+        if verb not in ("wine", "runinprefix", "run", "waitforexitandrun"):
+            raise ValueError("verb must be 'wine', 'runinprefix', 'run', or 'waitforexitandrun'")
+        wrap = str(body.get("wrap") or "direct").lower()
+        if wrap not in ("direct", "gamescope", "steam-runtime"):
+            raise ValueError("wrap must be 'direct', 'gamescope', or 'steam-runtime'")
+
+        proton_val = body.get("proton")
+        proton = str(proton_val).strip() if proton_val else None
+        notes = str(body.get("notes") or "").strip()
+        now = time.time()
+
+        with self._profiles_lock:
+            data = self._read_profiles_unlocked()
+            prev = data.get(pid) or {}
+            record: dict[str, object] = {
+                "id": pid,
+                "name": raw_name or pid,
+                "app": raw_app,
+                "exe": raw_exe,
+                "exe_path": raw_exe_path,
+                "args": args,
+                "proton": proton,
+                "prefix": prefix,
+                "mode": mode,
+                "verb": verb,
+                "wrap": wrap,
+                "wrap_args": wrap_args,
+                "presets": presets,
+                "env": env,
+                "notes": notes,
+                "created_at": float(prev.get("created_at") or now),
+                "updated_at": now,
+                "last_run_at": prev.get("last_run_at"),
+            }
+            data[pid] = record
+            self._write_profiles_unlocked(data)
+        return record
+
+    def delete_profile(self, profile_id: str) -> dict[str, object]:
+        pid = validate_segment_name(profile_id, "profile_id")
+        with self._profiles_lock:
+            data = self._read_profiles_unlocked()
+            if pid not in data:
+                raise KeyError(f"Profile not found: {pid}")
+            data.pop(pid, None)
+            self._write_profiles_unlocked(data)
+        return {"deleted": pid}
+
+    def launch_profile(self, profile_id: str, overrides: dict[str, object] | None = None) -> RunRecord:
+        prof = self.get_profile(profile_id)
+        payload: dict[str, object] = {
+            "app": prof.get("app") or "local",
+            "exe": prof.get("exe") or "",
+            "exe_path": prof.get("exe_path"),
+            "args": list(prof.get("args") or []),
+            "proton": prof.get("proton"),
+            "prefix": prof.get("prefix") or "default",
+            "mode": prof.get("mode") or "gui",
+            "verb": prof.get("verb") or "wine",
+            "wrap": prof.get("wrap") or "direct",
+            "wrap_args": list(prof.get("wrap_args") or []),
+            "env": dict(prof.get("env") or {}),
+        }
+        if overrides:
+            for k, v in overrides.items():
+                if v is not None:
+                    payload[k] = v
+        record = self.start_run(payload)
+        with self._profiles_lock:
+            data = self._read_profiles_unlocked()
+            if prof["id"] in data:
+                data[str(prof["id"])]["last_run_at"] = time.time()
+                self._write_profiles_unlocked(data)
+        return record
 
     def select_proton(self, requested: str | None) -> dict[str, str]:
         protons = discover_protons(self.steam_dir, mock=self.mock)
@@ -727,14 +891,22 @@ class AgentState:
             pass
 
     def start_run(self, body: dict[str, object]) -> RunRecord:
-        app = validate_segment_name(str(body.get("app", "")), "app")
-        exe_rel = str(body.get("exe", ""))
-        app_dir = self.apps_dir / app
-        if not app_dir.is_dir():
-            raise FileNotFoundError(f"App not found: {app}")
-        exe_path = resolve_safe_path(app_dir, exe_rel)
-        if not exe_path.is_file():
-            raise FileNotFoundError(f"Executable not found: {app}/{exe_rel}")
+        raw_exe_path = str(body.get("exe_path") or "").strip()
+        if raw_exe_path:
+            exe_path = Path(raw_exe_path).expanduser().resolve()
+            if not exe_path.is_file():
+                raise FileNotFoundError(f"Local executable not found: {exe_path}")
+            app = validate_segment_name(str(body.get("app") or "local"), "app")
+            exe_rel = str(body.get("exe") or exe_path.name)
+        else:
+            app = validate_segment_name(str(body.get("app", "")), "app")
+            exe_rel = str(body.get("exe", ""))
+            app_dir = self.apps_dir / app
+            if not app_dir.is_dir():
+                raise FileNotFoundError(f"App not found: {app}")
+            exe_path = resolve_safe_path(app_dir, exe_rel)
+            if not exe_path.is_file():
+                raise FileNotFoundError(f"Executable not found: {app}/{exe_rel}")
 
         raw_args = body.get("args") or []
         if not isinstance(raw_args, list):
@@ -1496,6 +1668,30 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                         shutil.rmtree(prefix_dir)
                     prefix_dir.mkdir(parents=True, exist_ok=True)
                     self._send_json(HTTPStatus.OK, {"reset": prefix_name, "path": str(prefix_dir)})
+                    return
+
+            # Launcher Profiles endpoints
+            if len(parts) >= 2 and parts[:2] == ["api", "profiles"]:
+                if method == "GET" and len(parts) == 2:
+                    self._send_json(HTTPStatus.OK, {"profiles": state.list_profiles()})
+                    return
+                if method == "POST" and len(parts) == 2:
+                    body = self._read_json_body()
+                    saved = state.save_profile(body)
+                    self._send_json(HTTPStatus.OK, saved)
+                    return
+
+                profile_id = parts[2]
+                if method == "GET" and len(parts) == 3:
+                    self._send_json(HTTPStatus.OK, state.get_profile(profile_id))
+                    return
+                if method == "DELETE" and len(parts) == 3:
+                    self._send_json(HTTPStatus.OK, state.delete_profile(profile_id))
+                    return
+                if method == "POST" and len(parts) == 4 and parts[3] == "launch":
+                    body = self._read_json_body() if int(self.headers.get("Content-Length") or "0") > 0 else {}
+                    record = state.launch_profile(profile_id, overrides=body)
+                    self._send_json(HTTPStatus.CREATED, record.to_dict())
                     return
 
             self._send_error_json(HTTPStatus.NOT_FOUND, "not_found", f"Unknown endpoint: {method} {path}")

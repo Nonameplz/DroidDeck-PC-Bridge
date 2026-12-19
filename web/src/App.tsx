@@ -4,16 +4,19 @@ import {
   connectEndpoint,
   deleteApp,
   deletePrefix,
+  deleteProfile,
   fetchAgentInfo,
   fetchAppManifest,
   fetchApps,
   fetchLocalStatus,
   fetchPrefixes,
+  fetchProfiles,
   fetchRunLog,
   fetchRuns,
   formatBytes,
   killRun,
   resetPrefix,
+  saveProfile,
   startRun,
   uploadBatch,
 } from "./api";
@@ -29,6 +32,7 @@ import type {
   AppManifest,
   Diagnostic,
   EnvRow,
+  LauncherProfile,
   LocalStatus,
   LogEntry,
   LogStream,
@@ -94,6 +98,7 @@ export default function App() {
   const [envRows, setEnvRows] = useState<EnvRow[]>([]);
 
   const [runs, setRuns] = useState<RunRecord[]>([]);
+  const [profiles, setProfiles] = useState<LauncherProfile[]>([]);
   const [activeRun, setActiveRun] = useState<RunRecord | null>(null);
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [diagnostics, setDiagnostics] = useState<Diagnostic[]>([]);
@@ -167,14 +172,16 @@ export default function App() {
         );
       }
 
-      const [appList, prefixList, runList] = await Promise.all([
+      const [appList, prefixList, runList, profileList] = await Promise.all([
         fetchApps(),
         fetchPrefixes(),
         fetchRuns(),
+        fetchProfiles(),
       ]);
       setApps(appList);
       setPrefixes(prefixList);
       setRuns(runList);
+      setProfiles(profileList);
 
       setSelectedApp((prev) => {
         const next = prev && appList.some((a) => a.name === prev) ? prev : appList[0]?.name || "";
@@ -494,6 +501,72 @@ export default function App() {
     }
   };
 
+  const handleSaveProfile = async (name: string, notes: string) => {
+    if (!selectedApp || !selectedExe) return;
+    try {
+      const mergedEnv: Record<string, string> = {};
+      const presetMap = new Map((localStatus?.presets ?? []).map((p) => [p.name, p.env]));
+      for (const pn of selectedPresets) {
+        Object.assign(mergedEnv, presetMap.get(pn) ?? {});
+      }
+      for (const row of envRows) {
+        const k = row.key.trim();
+        if (k) mergedEnv[k] = row.value;
+      }
+      const saved = await saveProfile({
+        name,
+        app: selectedApp,
+        exe: selectedExe,
+        args: parseArgs(argsText),
+        proton: selectedProton || null,
+        prefix: selectedPrefix || "default",
+        mode,
+        verb,
+        presets: selectedPresets,
+        env: mergedEnv,
+        notes,
+      });
+      setProfiles(await fetchProfiles());
+      showToast("ok", `已保存「${saved.name}」到手机启动器，可在 DroidDeck 桌面直接启动！`);
+    } catch (err) {
+      showToast("err", `保存启动项失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const handleLoadProfile = (profile: LauncherProfile) => {
+    if (profile.app) {
+      setSelectedApp(profile.app);
+      void refreshManifest(profile.app).then(() => {
+        if (profile.exe) setSelectedExe(profile.exe);
+      });
+    }
+    if (profile.proton) setSelectedProton(profile.proton);
+    if (profile.prefix) setSelectedPrefix(profile.prefix);
+    if (profile.verb) setVerb(profile.verb);
+    if (profile.mode) setMode(profile.mode);
+    setArgsText((profile.args ?? []).join(" "));
+    if (profile.presets && profile.presets.length > 0) {
+      setSelectedPresets(profile.presets);
+    }
+    const rows: EnvRow[] = Object.entries(profile.env ?? {}).map(([key, value], idx) => ({
+      id: `prof-${idx}-${Date.now()}`,
+      key,
+      value,
+    }));
+    setEnvRows(rows);
+    showToast("ok", `已载入启动项「${profile.name}」配置`);
+  };
+
+  const handleDeleteProfile = async (profileId: string) => {
+    try {
+      await deleteProfile(profileId);
+      setProfiles(await fetchProfiles());
+      showToast("ok", `已从手机启动器删除 ${profileId}`);
+    } catch (err) {
+      showToast("err", `删除启动项失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
   const handleExportLog = () => {
     const content = logs.map((l) => `[${l.stream}] ${l.text}`).join("\n");
     const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
@@ -582,6 +655,7 @@ export default function App() {
           selectedPresets={selectedPresets}
           envRows={envRows}
           runs={runs}
+          profiles={profiles}
           activeRunId={activeRun?.run_id ?? null}
           isRunning={activeRun?.status === "running"}
           starting={startingRun}
@@ -607,6 +681,9 @@ export default function App() {
           onStartRun={() => void handleStartRun()}
           onKillRun={() => void handleKillRun()}
           onInspectRun={(r) => void handleInspectRun(r)}
+          onSaveProfile={(name, notes) => void handleSaveProfile(name, notes)}
+          onLoadProfile={handleLoadProfile}
+          onDeleteProfile={(pid) => void handleDeleteProfile(pid)}
         />
 
         <main className="main-pane">
