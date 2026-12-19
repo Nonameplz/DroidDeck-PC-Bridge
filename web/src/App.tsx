@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   analyzeLog,
-  captureScreenshot,
   connectEndpoint,
   deleteApp,
   deletePrefix,
@@ -16,13 +15,11 @@ import {
   killRun,
   resetPrefix,
   startRun,
-  startScrcpy,
-  stopScrcpy,
   uploadBatch,
 } from "./api";
 import { DiagnosticsPanel } from "./components/DiagnosticsPanel";
 import { LogcatPanel } from "./components/LogcatPanel";
-import { RemoteScreenPanel } from "./components/RemoteScreenPanel";
+import { RemoteScreenPanel, type RemoteScreenHandle } from "./components/RemoteScreenPanel";
 import { Sidebar } from "./components/Sidebar";
 import { TopBar } from "./components/TopBar";
 import { VirtualLogList } from "./components/VirtualLogList";
@@ -111,10 +108,9 @@ export default function App() {
   const [uploading, setUploading] = useState(false);
   const [uploadMessage, setUploadMessage] = useState<string | null>(null);
   const [toast, setToast] = useState<{ kind: "err" | "ok"; text: string } | null>(null);
-  const [scrcpyBusy, setScrcpyBusy] = useState(false);
-  const [screencapBusy, setScreencapBusy] = useState(false);
-  const [screenshotUrl, setScreenshotUrl] = useState<string | null>(null);
   const [splitRemote, setSplitRemote] = useState(false);
+  const [remoteConnected, setRemoteConnected] = useState(false);
+  const [startingRun, setStartingRun] = useState(false);
   const [connectOpen, setConnectOpen] = useState(false);
   const [connUrl, setConnUrl] = useState("http://127.0.0.1:18080");
   const [connToken, setConnToken] = useState("");
@@ -123,6 +119,7 @@ export default function App() {
   const [connBusy, setConnBusy] = useState(false);
 
   const esRef = useRef<EventSource | null>(null);
+  const remoteRef = useRef<RemoteScreenHandle | null>(null);
   const lineCounterRef = useRef(0);
   const analyzeTimerRef = useRef<number | null>(null);
   const logsRef = useRef<LogEntry[]>([]);
@@ -215,9 +212,8 @@ export default function App() {
     return () => {
       esRef.current?.close();
       if (analyzeTimerRef.current) window.clearTimeout(analyzeTimerRef.current);
-      if (screenshotUrl) URL.revokeObjectURL(screenshotUrl);
     };
-  }, [screenshotUrl]);
+  }, []);
 
   const runAnalysis = useCallback(
     async (entries: LogEntry[], exitCode: number | null, status: string | null) => {
@@ -376,25 +372,38 @@ export default function App() {
   };
 
   const handleStartRun = async () => {
-    if (!selectedApp || !selectedExe) return;
-    const mergedEnv: Record<string, string> = {};
-    for (const pName of selectedPresets) {
-      const found = localStatus?.presets.find((p) => p.name === pName);
-      if (found) Object.assign(mergedEnv, found.env);
-    }
-    for (const row of envRows) {
-      const k = row.key.trim();
-      if (k) mergedEnv[k] = row.value;
-    }
-
-    const timeoutVal = timeoutText.trim() ? Number(timeoutText.trim()) : null;
-    lineCounterRef.current = 0;
-    setLogs([]);
-    setDiagnostics([]);
-    setHighlightLine(null);
-    setTab("logs");
-
+    if (!selectedApp || !selectedExe || startingRun) return;
+    setStartingRun(true);
     try {
+      const mergedEnv: Record<string, string> = {};
+      for (const pName of selectedPresets) {
+        const found = localStatus?.presets.find((p) => p.name === pName);
+        if (found) Object.assign(mergedEnv, found.env);
+      }
+      for (const row of envRows) {
+        const k = row.key.trim();
+        if (k) mergedEnv[k] = row.value;
+      }
+
+      const timeoutVal = timeoutText.trim() ? Number(timeoutText.trim()) : null;
+      lineCounterRef.current = 0;
+      setLogs([]);
+      setDiagnostics([]);
+      setHighlightLine(null);
+      if (tab !== "remote") setTab("logs");
+
+      // In GUI mode, auto-connect the DroidDeck virtual display first so Wine/KWin
+      // initializes directly at the target 16:9 resolution without mid-run resize flicker.
+      const hasReadyAdb = Boolean(localStatus?.adb_found && localStatus?.device);
+      if (mode === "gui" && hasReadyAdb && remoteRef.current && !remoteRef.current.isConnected()) {
+        if (tab !== "remote") setSplitRemote(true);
+        showToast("ok", "正在先连接 DroidDeck 虚拟屏以同步分辨率，随后自动启动...");
+        const ok = await remoteRef.current.ensureConnected(8000);
+        if (!ok) {
+          showToast("err", "虚拟屏未能在限定时间内就绪，仍将继续启动应用。");
+        }
+      }
+
       const rec = await startRun({
         app: selectedApp,
         exe: selectedExe,
@@ -411,6 +420,8 @@ export default function App() {
       attachStream(rec.run_id);
     } catch (err) {
       showToast("err", `启动失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setStartingRun(false);
     }
   };
 
@@ -483,39 +494,6 @@ export default function App() {
     }
   };
 
-  const handleToggleScrcpy = async () => {
-    setScrcpyBusy(true);
-    try {
-      if (localStatus?.scrcpy.running) {
-        await stopScrcpy();
-        showToast("ok", "已停止 scrcpy");
-      } else {
-        await startScrcpy(localStatus?.device?.serial);
-        showToast("ok", "已启动 scrcpy 投屏窗口");
-      }
-      setLocalStatus(await fetchLocalStatus());
-    } catch (err) {
-      showToast("err", err instanceof Error ? err.message : String(err));
-    } finally {
-      setScrcpyBusy(false);
-    }
-  };
-
-  const handleScreencap = async () => {
-    setScreencapBusy(true);
-    try {
-      const nextUrl = await captureScreenshot();
-      setScreenshotUrl((prev) => {
-        if (prev) URL.revokeObjectURL(prev);
-        return nextUrl;
-      });
-    } catch (err) {
-      showToast("err", `截屏失败：${err instanceof Error ? err.message : String(err)}`);
-    } finally {
-      setScreencapBusy(false);
-    }
-  };
-
   const handleExportLog = () => {
     const content = logs.map((l) => `[${l.stream}] ${l.text}`).join("\n");
     const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
@@ -566,6 +544,13 @@ export default function App() {
 
   const diagErrorCount = diagnostics.filter((d) => d.severity === "error").length;
   const diagWarnCount = diagnostics.filter((d) => d.severity === "warning").length;
+  const showRemoteFull = tab === "remote";
+  const showRemoteSplit = splitRemote && !showRemoteFull;
+  const remotePaneClass = showRemoteFull
+    ? "remote-pane-full"
+    : showRemoteSplit
+    ? "split-left"
+    : "hidden";
 
   return (
     <div className="app-shell">
@@ -573,12 +558,8 @@ export default function App() {
         localStatus={localStatus}
         agentInfo={agentInfo}
         agentError={agentError}
-        scrcpyBusy={scrcpyBusy}
-        screencapBusy={screencapBusy}
         onRefresh={() => void refreshAll()}
         onOpenConnect={handleOpenConnect}
-        onToggleScrcpy={() => void handleToggleScrcpy()}
-        onScreencap={() => void handleScreencap()}
       />
 
       {toast && <div className={`toast toast-${toast.kind}`}>{toast.text}</div>}
@@ -603,6 +584,7 @@ export default function App() {
           runs={runs}
           activeRunId={activeRun?.run_id ?? null}
           isRunning={activeRun?.status === "running"}
+          starting={startingRun}
           uploading={uploading}
           uploadMessage={uploadMessage}
           onSelectApp={(a) => {
@@ -660,6 +642,7 @@ export default function App() {
                 }}
               >
                 远程操控
+                {remoteConnected && <span className="dot dot-ok" />}
               </button>
             </div>
 
@@ -667,12 +650,16 @@ export default function App() {
               <button
                 className={`btn btn-xs ${splitRemote ? "btn-primary" : "btn-secondary"}`}
                 onClick={() => {
-                  if (tab === "remote") setTab("logs");
-                  setSplitRemote((v) => !v);
+                  if (tab === "remote") {
+                    setTab("logs");
+                    setSplitRemote(true);
+                  } else {
+                    setSplitRemote((v) => !v);
+                  }
                 }}
-                title="开启/关闭左侧远程画面 + 右侧调试日志分屏模式"
+                title="开启/关闭左侧远程画面 + 右侧调试日志分屏模式（不断开当前视频流）"
               >
-                {splitRemote ? "关闭分屏" : "分屏操控"}
+                {showRemoteSplit ? "关闭分屏" : "分屏操控"}
               </button>
 
               {activeRun && (
@@ -701,18 +688,18 @@ export default function App() {
             </div>
           </div>
 
-          <div className={`main-body ${splitRemote ? "main-body-split" : ""}`}>
-            {splitRemote && tab !== "remote" && (
-              <div className="split-left">
-                <RemoteScreenPanel
-                  adbFound={Boolean(localStatus?.adb_found)}
-                  hasDevice={Boolean(localStatus?.device)}
-                  compact
-                />
-              </div>
-            )}
+          <div className={`main-body ${showRemoteSplit ? "main-body-split" : ""}`}>
+            <div className={remotePaneClass}>
+              <RemoteScreenPanel
+                ref={remoteRef}
+                adbFound={Boolean(localStatus?.adb_found)}
+                hasDevice={Boolean(localStatus?.device)}
+                compact={showRemoteSplit}
+                onConnectionChange={setRemoteConnected}
+              />
+            </div>
 
-            <div className="split-right">
+            <div className={showRemoteFull ? "hidden" : "split-right"}>
               {tab === "logs" && (
                 <div className="logs-panel">
                   <div className="toolbar">
@@ -794,13 +781,6 @@ export default function App() {
                   presets={localStatus?.logcat_presets ?? {}}
                 />
               )}
-
-              {tab === "remote" && (
-                <RemoteScreenPanel
-                  adbFound={Boolean(localStatus?.adb_found)}
-                  hasDevice={Boolean(localStatus?.device)}
-                />
-              )}
             </div>
           </div>
         </main>
@@ -875,25 +855,6 @@ export default function App() {
                 </button>
               </div>
             </div>
-          </div>
-        </div>
-      )}
-
-      {screenshotUrl && (
-        <div className="modal-backdrop" onClick={() => setScreenshotUrl(null)}>
-          <div className="modal" onClick={(e) => e.stopPropagation()}>
-            <div className="modal-header">
-              <span>真机截屏预览</span>
-              <div className="row gap-sm">
-                <a className="btn btn-xs btn-primary" href={screenshotUrl} download="droiddeck-screen.png">
-                  下载 PNG
-                </a>
-                <button className="btn btn-xs btn-secondary" onClick={() => setScreenshotUrl(null)}>
-                  关闭
-                </button>
-              </div>
-            </div>
-            <img className="modal-img" src={screenshotUrl} alt="Device screenshot" />
           </div>
         </div>
       )}

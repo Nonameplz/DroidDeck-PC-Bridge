@@ -142,34 +142,6 @@ export async function analyzeLog(
   return data.diagnostics ?? [];
 }
 
-export function startScrcpy(serial?: string | null): Promise<Record<string, unknown>> {
-  return jsonFetch("/local/scrcpy/start", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ serial: serial ?? null }),
-  });
-}
-
-export function stopScrcpy(): Promise<Record<string, unknown>> {
-  return jsonFetch("/local/scrcpy/stop", { method: "POST" });
-}
-
-export async function captureScreenshot(): Promise<string> {
-  const resp = await fetch("/local/screencap", { method: "POST" });
-  if (!resp.ok) {
-    let msg = `HTTP ${resp.status}`;
-    try {
-      const data = await resp.json();
-      msg = data.detail || msg;
-    } catch {
-      // ignore
-    }
-    throw new Error(msg);
-  }
-  const blob = await resp.blob();
-  return URL.createObjectURL(blob);
-}
-
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return "-";
   const units = ["B", "KB", "MB", "GB"];

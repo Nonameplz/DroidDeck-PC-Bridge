@@ -36,13 +36,12 @@ from ddbg.adb import (
     get_screen_size,
     list_devices,
     pick_device,
-    screencap,
 )
 from ddbg.analyzer import analyze_text
 from ddbg.config import DdbgConfig
 from ddbg.presets import list_presets
 from ddbg.remote import StreamMeta, stream_screencap_snapshots, stream_scrcpy_h264
-from ddbg.scrcpy import ScrcpyManager, find_scrcpy_server
+from ddbg.scrcpy import find_scrcpy_server
 from ddbg.uhid import ScrcpyUhidController
 
 DEFAULT_STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -53,10 +52,6 @@ class AnalyzeRequest(BaseModel):
     text: str = ""
     exit_code: int | None = None
     status: str | None = None
-
-
-class ScrcpyStartRequest(BaseModel):
-    serial: str | None = None
 
 
 class ConnectRequest(BaseModel):
@@ -132,7 +127,6 @@ def create_app(
         "serial": active_cfg.serial,
     }
     resolved_static = (static_dir or DEFAULT_STATIC_DIR).resolve()
-    scrcpy_mgr = ScrcpyManager(active_cfg.scrcpy_path)
     remote_stream_lock = asyncio.Lock()
     active_remote_tasks: list[asyncio.Task[object]] = []
 
@@ -172,10 +166,7 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         _try_ensure_forward()
-        try:
-            yield
-        finally:
-            scrcpy_mgr.stop()
+        yield
 
     api = FastAPI(title="DroidDeck-PC-Bridge Local UI Server", version=__version__, lifespan=lifespan)
 
@@ -224,9 +215,10 @@ def create_app(
                 adb_error = str(exc)
 
         server_jar, server_ver = await asyncio.to_thread(find_scrcpy_server, active_cfg.scrcpy_path)
-        scrcpy_st = scrcpy_mgr.status()
-        scrcpy_st["server_available"] = server_jar is not None
-        scrcpy_st["version"] = server_ver
+        scrcpy_st = {
+            "available": server_jar is not None,
+            "version": server_ver,
+        }
 
         return {
             "version": __version__,
@@ -301,45 +293,6 @@ def create_app(
     async def local_analyze(body: AnalyzeRequest) -> dict[str, object]:
         diags = analyze_text(body.text, exit_code=body.exit_code, status=body.status)
         return {"diagnostics": [d.to_dict() for d in diags]}
-
-    @api.post("/local/scrcpy/start")
-    async def local_scrcpy_start(body: ScrcpyStartRequest | None = None) -> dict[str, object]:
-        serial = body.serial if body and body.serial else _current_serial()
-        if not serial and not _current_no_adb():
-            adb_path = find_adb(active_cfg.adb_path)
-            if adb_path:
-                try:
-                    serial = (await asyncio.to_thread(pick_device, adb_path, None)).serial
-                except AdbError:
-                    serial = None
-        try:
-            return scrcpy_mgr.start(serial=serial)
-        except FileNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except OSError as exc:
-            raise HTTPException(status_code=500, detail=f"Failed to launch scrcpy: {exc}") from exc
-
-    @api.post("/local/scrcpy/stop")
-    async def local_scrcpy_stop() -> dict[str, object]:
-        return scrcpy_mgr.stop()
-
-    @api.post("/local/screencap")
-    async def local_screencap() -> Response:
-        if _current_no_adb():
-            raise HTTPException(status_code=400, detail="ADB is disabled (--no-adb)")
-        adb_path = find_adb(active_cfg.adb_path)
-        if not adb_path:
-            raise HTTPException(status_code=404, detail="ADB executable not found")
-        try:
-            dev = await asyncio.to_thread(pick_device, adb_path, _current_serial())
-            png = await asyncio.to_thread(screencap, adb_path, dev.serial)
-            return Response(
-                content=png,
-                media_type="image/png",
-                headers={"Cache-Control": "no-store"},
-            )
-        except AdbError as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     @api.get("/local/logcat/stream")
     async def local_logcat_stream(

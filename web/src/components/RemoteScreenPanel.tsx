@@ -1,11 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from "react";
 
 const FRAME_H264_DELTA = 0x00;
 const FRAME_H264_CONFIG = 0x01;
 const FRAME_H264_KEY = 0x02;
 const FRAME_PNG_SNAPSHOT = 0x10;
 
-type QualityPreset = "fast" | "balanced" | "sharp" | "snapshot";
+type QualityPreset = "fast" | "balanced" | "sharp";
 type DisplayMode = "virtual" | "mirror";
 
 const QUALITY_CONFIG: Record<
@@ -14,7 +14,6 @@ const QUALITY_CONFIG: Record<
     mirrorLabel: string;
     virtualLabel: string;
     virtualRes: string;
-    mode: "auto" | "snapshot";
     maxSize: number;
     maxFps: number;
     bitRate: number;
@@ -25,7 +24,6 @@ const QUALITY_CONFIG: Record<
     mirrorLabel: "流畅 960p/30",
     virtualLabel: "720p/60 (1280×720)",
     virtualRes: "1280x720",
-    mode: "auto",
     maxSize: 960,
     maxFps: 30,
     bitRate: 3_500_000,
@@ -35,7 +33,6 @@ const QUALITY_CONFIG: Record<
     mirrorLabel: "均衡 1280p/60",
     virtualLabel: "900p/60 (1600×900)",
     virtualRes: "1600x900",
-    mode: "auto",
     maxSize: 1280,
     maxFps: 60,
     bitRate: 6_000_000,
@@ -45,20 +42,9 @@ const QUALITY_CONFIG: Record<
     mirrorLabel: "高清 1600p/60",
     virtualLabel: "1080p/60 (1920×1080)",
     virtualRes: "1920x1080",
-    mode: "auto",
     maxSize: 1600,
     maxFps: 60,
     bitRate: 8_000_000,
-    snapFps: 3,
-  },
-  snapshot: {
-    mirrorLabel: "兼容快照流",
-    virtualLabel: "兼容快照流（主屏）",
-    virtualRes: "1280x720",
-    mode: "snapshot",
-    maxSize: 1280,
-    maxFps: 10,
-    bitRate: 1_000_000,
     snapFps: 3,
   },
 };
@@ -108,13 +94,36 @@ function extractAvcCodec(annexB: Uint8Array): string {
   return "avc1.42E01E";
 }
 
+function bytesEqual(a: Uint8Array | null, b: Uint8Array): boolean {
+  if (!a || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+export interface RemoteScreenHandle {
+  isConnected: () => boolean;
+  ensureConnected: (timeoutMs?: number) => Promise<boolean>;
+}
+
 interface RemoteScreenPanelProps {
   adbFound: boolean;
   hasDevice: boolean;
   compact?: boolean;
+  onConnectionChange?: (connected: boolean) => void;
 }
 
-export function RemoteScreenPanel({ adbFound, hasDevice, compact = false }: RemoteScreenPanelProps) {
+export const RemoteScreenPanel = forwardRef<RemoteScreenHandle, RemoteScreenPanelProps>(
+  function RemoteScreenPanel(
+    {
+      adbFound,
+      hasDevice,
+      compact = false,
+      onConnectionChange,
+    },
+    ref
+  ) {
   const [displayMode, setDisplayMode] = useState<DisplayMode>("virtual");
   const [quality, setQuality] = useState<QualityPreset>("fast");
   const [connected, setConnected] = useState(false);
@@ -146,6 +155,20 @@ export function RemoteScreenPanel({ adbFound, hasDevice, compact = false }: Remo
   const inputModeRef = useRef<"uhid" | "adb" | null>(null);
   const lastHoverTRef = useRef(0);
   const pointerDownRef = useRef<{ x: number; y: number; t: number; button: number; lastMoveT: number } | null>(null);
+  const streamReadyRef = useRef(false);
+  const settleTimerRef = useRef<number | null>(null);
+  const readyWaitersRef = useRef<Array<(ok: boolean) => void>>([]);
+
+  const flushReadyWaiters = useCallback((ok: boolean) => {
+    if (settleTimerRef.current !== null) {
+      window.clearTimeout(settleTimerRef.current);
+      settleTimerRef.current = null;
+    }
+    const waiters = readyWaitersRef.current.splice(0);
+    for (const resolve of waiters) {
+      resolve(ok);
+    }
+  }, []);
 
   const cleanupDecoder = useCallback(() => {
     if (rafIdRef.current !== null) {
@@ -174,6 +197,8 @@ export function RemoteScreenPanel({ adbFound, hasDevice, compact = false }: Remo
   }, []);
 
   const disconnect = useCallback(() => {
+    streamReadyRef.current = false;
+    flushReadyWaiters(false);
     const ws = wsRef.current;
     wsRef.current = null;
     if (ws) {
@@ -195,7 +220,7 @@ export function RemoteScreenPanel({ adbFound, hasDevice, compact = false }: Remo
     setInputMode(null);
     setInputWarning(null);
     setFps(0);
-  }, [cleanupDecoder]);
+  }, [cleanupDecoder, flushReadyWaiters]);
 
   const sendControl = useCallback((payload: Record<string, unknown>) => {
     const ws = wsRef.current;
@@ -215,7 +240,7 @@ export function RemoteScreenPanel({ adbFound, hasDevice, compact = false }: Remo
       const qKey = presetOverride ?? quality;
       const dMode = displayOverride ?? displayMode;
       const q = QUALITY_CONFIG[qKey];
-      const useSnapshot = forceSnapshot || q.mode === "snapshot" || !hasWebCodecs();
+      const useSnapshot = forceSnapshot || !hasWebCodecs();
       const effectiveFps = dMode === "virtual" && qKey === "fast" ? 60 : q.maxFps;
       const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
       const params = new URLSearchParams({
@@ -232,7 +257,7 @@ export function RemoteScreenPanel({ adbFound, hasDevice, compact = false }: Remo
 
       setConnecting(true);
       setStatusText(
-        !hasWebCodecs() && q.mode !== "snapshot"
+        !hasWebCodecs()
           ? "当前浏览器非安全上下文/不支持 WebCodecs，使用兼容快照流连接中..."
           : dMode === "virtual" && !useSnapshot
             ? `正在启动 DroidDeck 独立虚拟屏 (${q.virtualRes})...`
@@ -263,19 +288,25 @@ export function RemoteScreenPanel({ adbFound, hasDevice, compact = false }: Remo
               setInputMode(nextInput);
               if (nextInput === "uhid") setInputWarning(null);
               setResolution(`${msg.width}×${msg.height}`);
-              if (canvasRef.current && msg.width > 0 && msg.height > 0) {
-                canvasRef.current.width = msg.width;
-                canvasRef.current.height = msg.height;
-                ctxRef.current = null;
-              }
               const dispLabel = nextDisp === "virtual" ? "DroidDeck 虚拟屏 · " : "主屏镜像 · ";
               const extra = msg.note ? ` · ${msg.note}` : msg.scrcpy_version ? ` · scrcpy ${msg.scrcpy_version}` : "";
               const ctrlLabel = nextInput === "uhid" ? " · UHID 键鼠直连" : " · ADB 输入";
               setStatusText(`${dispLabel}${msg.mode === "h264" ? "H.264 硬件编码流" : "PNG 快照流"}${extra}${ctrlLabel}`);
+              if (!streamReadyRef.current && settleTimerRef.current === null) {
+                const settleMs = nextDisp === "virtual" ? 1300 : 300;
+                settleTimerRef.current = window.setTimeout(() => {
+                  settleTimerRef.current = null;
+                  if (wsRef.current === ws && ws.readyState === WebSocket.OPEN) {
+                    streamReadyRef.current = true;
+                    flushReadyWaiters(true);
+                  }
+                }, settleMs);
+              }
             } else if (msg.type === "input_warning") {
               setInputWarning(String(msg.message || ""));
             } else if (msg.type === "error") {
               setStatusText(`错误：${msg.message}`);
+              flushReadyWaiters(false);
             } else if (msg.type === "warn") {
               setStatusText(`提示：${msg.message}`);
             }
@@ -302,10 +333,18 @@ export function RemoteScreenPanel({ adbFound, hasDevice, compact = false }: Remo
 
         // H.264 WebCodecs path
         if (flag === FRAME_H264_CONFIG) {
-          configBufRef.current = new Uint8Array(payload);
-          const codec = extractAvcCodec(payload);
+          const existingDec = decoderRef.current;
+          if (
+            existingDec &&
+            existingDec.state === "configured" &&
+            bytesEqual(configBufRef.current, payload)
+          ) {
+            return;
+          }
+          const nextConfig = new Uint8Array(payload);
+          const codec = extractAvcCodec(nextConfig);
           cleanupDecoder();
-          configBufRef.current = new Uint8Array(payload);
+          configBufRef.current = nextConfig;
           waitingKeyRef.current = true;
           try {
             const dec = new VideoDecoder({
@@ -334,7 +373,7 @@ export function RemoteScreenPanel({ adbFound, hasDevice, compact = false }: Remo
                         setResolution(`${f.displayWidth}×${f.displayHeight}`);
                       }
                       if (!ctxRef.current) {
-                        ctxRef.current = canvas.getContext("2d", { alpha: false, desynchronized: true });
+                        ctxRef.current = canvas.getContext("2d", { alpha: false });
                       }
                       if (ctxRef.current) {
                         ctxRef.current.drawImage(f, 0, 0, canvas.width, canvas.height);
@@ -377,7 +416,7 @@ export function RemoteScreenPanel({ adbFound, hasDevice, compact = false }: Remo
           chunkData = merged;
         }
 
-        tsRef.current += Math.round(1_000_000 / Math.max(1, q.maxFps));
+        tsRef.current += Math.round(1_000_000 / Math.max(1, effectiveFps));
         try {
           dec.decode(
             new EncodedVideoChunk({
@@ -394,9 +433,12 @@ export function RemoteScreenPanel({ adbFound, hasDevice, compact = false }: Remo
 
       ws.onerror = () => {
         setStatusText("远控 WebSocket 连接异常。");
+        flushReadyWaiters(false);
       };
 
       ws.onclose = () => {
+        streamReadyRef.current = false;
+        flushReadyWaiters(false);
         cleanupDecoder();
         inputModeRef.current = null;
         pointerDownRef.current = null;
@@ -407,7 +449,43 @@ export function RemoteScreenPanel({ adbFound, hasDevice, compact = false }: Remo
         setFps(0);
       };
     },
-    [adbFound, hasDevice, quality, displayMode, disconnect, cleanupDecoder]
+    [adbFound, hasDevice, quality, displayMode, disconnect, cleanupDecoder, flushReadyWaiters]
+  );
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      isConnected: () =>
+        streamReadyRef.current && wsRef.current !== null && wsRef.current.readyState === WebSocket.OPEN,
+      ensureConnected: (timeoutMs = 8000) => {
+        if (streamReadyRef.current && wsRef.current?.readyState === WebSocket.OPEN) {
+          return Promise.resolve(true);
+        }
+        if (!adbFound || !hasDevice) {
+          return Promise.resolve(false);
+        }
+        return new Promise<boolean>((resolve) => {
+          let settled = false;
+          const finish = (ok: boolean) => {
+            if (settled) return;
+            settled = true;
+            window.clearTimeout(timer);
+            resolve(ok);
+          };
+          const timer = window.setTimeout(() => {
+            const idx = readyWaitersRef.current.indexOf(finish);
+            if (idx >= 0) readyWaitersRef.current.splice(idx, 1);
+            finish(false);
+          }, timeoutMs);
+          readyWaitersRef.current.push(finish);
+          const curWs = wsRef.current;
+          if (!curWs || (curWs.readyState !== WebSocket.CONNECTING && curWs.readyState !== WebSocket.OPEN)) {
+            connect();
+          }
+        });
+      },
+    }),
+    [adbFound, hasDevice, connect]
   );
 
   useEffect(() => {
@@ -573,12 +651,45 @@ export function RemoteScreenPanel({ adbFound, hasDevice, compact = false }: Remo
     sendControl({ type: "key_up", code: e.code });
   };
 
+  useEffect(() => {
+    onConnectionChange?.(connected);
+  }, [connected, onConnectionChange]);
+
   const handleSendText = () => {
     const val = textInput;
     if (!val) return;
     sendControl({ type: "text", text: val });
     setTextInput("");
   };
+
+  const handleSaveScreenshot = () => {
+    const now = new Date();
+    const pad = (n: number) => String(n).padStart(2, "0");
+    const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+    const filename = `droiddeck-${activeDisplayMode}-${stamp}.png`;
+
+    if (activeMode === "snapshot" && snapUrlRef.current) {
+      const a = document.createElement("a");
+      a.href = snapUrlRef.current;
+      a.download = filename;
+      a.click();
+      return;
+    }
+
+    const canvas = canvasRef.current;
+    if (!canvas || canvas.width <= 0 || canvas.height <= 0) return;
+    canvas.toBlob((blob) => {
+      if (!blob) return;
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      a.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }, "image/png");
+  };
+
+  const showAndroidNav = connected && (activeDisplayMode === "mirror" || inputMode === "adb");
 
   return (
     <div className={`remote-panel ${compact ? "remote-panel-compact" : ""}`}>
@@ -642,27 +753,33 @@ export function RemoteScreenPanel({ adbFound, hasDevice, compact = false }: Remo
               拉起 DroidDeck
             </button>
           )}
-          <button className="btn btn-xs btn-secondary" disabled={!connected} onClick={() => sendControl({ type: "key", keycode: "back" })}>
-            返回
-          </button>
-          <button className="btn btn-xs btn-secondary" disabled={!connected} onClick={() => sendControl({ type: "key", keycode: "home" })}>
-            主页
-          </button>
-          <button className="btn btn-xs btn-secondary" disabled={!connected} onClick={() => sendControl({ type: "key", keycode: "recents" })}>
-            多任务
-          </button>
-          <button className="btn btn-xs btn-secondary" disabled={!connected} onClick={() => sendControl({ type: "key", keycode: "esc" })}>
-            Esc
-          </button>
-          <button className="btn btn-xs btn-secondary" disabled={!connected} onClick={() => sendControl({ type: "key", keycode: "enter" })}>
-            Enter
+          {showAndroidNav && (
+            <>
+              <button className="btn btn-xs btn-secondary" onClick={() => sendControl({ type: "key", keycode: "back" })}>
+                返回
+              </button>
+              <button className="btn btn-xs btn-secondary" onClick={() => sendControl({ type: "key", keycode: "home" })}>
+                主页
+              </button>
+              <button className="btn btn-xs btn-secondary" onClick={() => sendControl({ type: "key", keycode: "recents" })}>
+                多任务
+              </button>
+            </>
+          )}
+          <button
+            className="btn btn-xs btn-secondary"
+            disabled={!connected}
+            title="直接导出当前远控画面为 PNG 图片"
+            onClick={handleSaveScreenshot}
+          >
+            保存截图
           </button>
         </div>
       </div>
 
       <div className="subbar row justify-between gap-sm">
         <span>{statusText}</span>
-        {connected && (
+        {connected && inputMode === "adb" && (
           <div className="row gap-xs">
             <input
               className="input input-xs"
@@ -747,4 +864,4 @@ export function RemoteScreenPanel({ adbFound, hasDevice, compact = false }: Remo
       </div>
     </div>
   );
-}
+});

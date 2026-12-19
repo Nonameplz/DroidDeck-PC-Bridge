@@ -29,6 +29,7 @@ interface SidebarProps {
   runs: RunRecord[];
   activeRunId: string | null;
   isRunning: boolean;
+  starting?: boolean;
   uploading: boolean;
   uploadMessage: string | null;
   onSelectApp: (app: string) => void;
@@ -178,7 +179,9 @@ export function Sidebar(props: SidebarProps) {
     props.onChangeEnvRows(props.envRows.filter((r) => r.id !== id));
   };
 
-  const canRun = Boolean(props.agentInfo && props.selectedApp && props.selectedExe && !props.isRunning);
+  const canRun = Boolean(
+    props.agentInfo && props.selectedApp && props.selectedExe && !props.isRunning && !props.starting
+  );
 
   return (
     <aside className="sidebar">
@@ -489,7 +492,7 @@ export function Sidebar(props: SidebarProps) {
             </button>
           ) : (
             <button className="btn btn-primary flex-1" disabled={!canRun} onClick={props.onStartRun}>
-              ▶ 启动运行
+              {props.starting ? "正在准备虚拟屏并启动..." : "▶ 启动运行"}
             </button>
           )}
         </div>

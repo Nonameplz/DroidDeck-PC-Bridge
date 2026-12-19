@@ -4,24 +4,16 @@ interface TopBarProps {
   localStatus: LocalStatus | null;
   agentInfo: AgentInfo | null;
   agentError: string | null;
-  scrcpyBusy: boolean;
-  screencapBusy: boolean;
   onRefresh: () => void;
   onOpenConnect: () => void;
-  onToggleScrcpy: () => void;
-  onScreencap: () => void;
 }
 
 export function TopBar({
   localStatus,
   agentInfo,
   agentError,
-  scrcpyBusy,
-  screencapBusy,
   onRefresh,
   onOpenConnect,
-  onToggleScrcpy,
-  onScreencap,
 }: TopBarProps) {
   const mode = localStatus?.connection_mode === "usb" ? "USB" : "Wi-Fi / LAN";
   const deviceLabel = localStatus?.device
@@ -33,7 +25,6 @@ export function TopBar({
     agentInfo && agentInfo.workspace_free_mb >= 0
       ? `${(agentInfo.workspace_free_mb / 1024).toFixed(1)} GB`
       : "-";
-  const scrcpyRunning = Boolean(localStatus?.scrcpy.running);
 
   return (
     <header className="topbar">
@@ -77,24 +68,6 @@ export function TopBar({
       </div>
 
       <div className="topbar-actions">
-        <button
-          className={`btn ${scrcpyRunning ? "btn-danger" : "btn-secondary"}`}
-          onClick={onToggleScrcpy}
-          disabled={scrcpyBusy || !localStatus?.scrcpy.available}
-          title={localStatus?.scrcpy.available ? localStatus.scrcpy.binary || "scrcpy" : "未找到 scrcpy"}
-        >
-          {scrcpyRunning ? "停止 scrcpy" : "一键 scrcpy 投屏"}
-        </button>
-
-        <button
-          className="btn btn-secondary"
-          onClick={onScreencap}
-          disabled={screencapBusy || !localStatus?.adb_found}
-          title="调用 adb exec-out screencap -p 抓取当前真机画面"
-        >
-          {screencapBusy ? "截屏中..." : "真机截屏"}
-        </button>
-
         <button className="btn btn-ghost" onClick={onRefresh} title="刷新设备与应用状态">
           刷新
         </button>

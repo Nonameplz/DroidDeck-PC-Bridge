@@ -12,12 +12,7 @@ export interface LogcatPresetMeta {
 
 export interface ScrcpyStatus {
   available: boolean;
-  server_available?: boolean;
   version?: string | null;
-  binary: string | null;
-  running: boolean;
-  pid: number | null;
-  serial: string | null;
 }
 
 export interface AdbDevice {

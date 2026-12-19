@@ -847,13 +847,6 @@ body,
   font-weight: 700;
 }
 
-.modal-img {
-  max-width: 90vw;
-  max-height: calc(92vh - 54px);
-  object-fit: contain;
-  background: #000;
-}
-
 .modal-sm {
   width: 440px;
   max-width: 92vw;
@@ -903,6 +896,14 @@ body,
   min-height: 0;
 }
 
+.remote-pane-full {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
 .split-right {
   flex: 1;
   min-width: 0;
@@ -945,14 +946,10 @@ body,
 }
 
 .remote-surface {
-  max-width: 100%;
-  max-height: 100%;
-  width: auto;
-  height: auto;
+  width: 100%;
+  height: 100%;
   object-fit: contain;
-  border-radius: 6px;
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.6);
   cursor: crosshair;
   touch-action: none;
-  background: #000;
+  background: transparent;
 }
