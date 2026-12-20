@@ -264,3 +264,16 @@ python decky-plugin/scripts/build_package.py
 - [Decky Loader 插件与脚本说明](docs/decky-plugin.md)
 - [分阶段开发计划](docs/development-plan.md)
 - [DroidDeck-PC 跨设备联调可行性分析](DroidDeck-PC跨设备联调可行性分析.md)
+
+---
+
+## Contributors & 协同开发声明
+
+本项目由人类开发者与 AI 助手协同完成：
+
+| Contributor | 角色与贡献 |
+| :--- | :--- |
+| **[@Nonameplz](https://github.com/Nonameplz)** | 项目发起人、产品设计、真机环境搭建与实机验证 |
+| **Gemini Neon** *(via Google Antigravity)* | AI Co-Author —— 架构设计、Agent / CLI / Web 控制台 / MCP / Exe 启动器开发、实机排障与文档编写 |
+
+> **AI 协同开发声明**：本仓库中的大部分代码、测试套件与技术文档均在 **Gemini Neon**（Google Antigravity）的深度协作下完成，并经由真机实测与人工验收。
